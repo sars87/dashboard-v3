@@ -165,5 +165,4 @@ fi
 
 echo "=========================================================="
 echo "v10.6 Deployed Successfully for $TARGET_USER"
-echo "Electricity analytics: http://127.0.0.1:8088/electricity"
 echo "=========================================================="
