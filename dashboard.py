@@ -1,6 +1,6 @@
 
 from flask import Flask, request, redirect, session, render_template_string, jsonify
-import os, subprocess, socket, re, json, urllib.request, time, shutil, threading, tempfile, ipaddress
+import os, subprocess, socket, re, json, urllib.request, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, quote
 from datetime import datetime
@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v12.5"
+VERSION = "v12.6"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -84,6 +84,268 @@ def set_repo_url(url):
     except Exception:
         pass
 
+
+# --- Router (Huawei EG8145X6 ONT): connected devices, block / unblock ---
+# The router allows one admin web session at a time, so every operation logs
+# in, does its work and logs out again; a browser session on the router is
+# only interrupted for that moment. Blocking uses the router's Wi-Fi MAC
+# filter in blacklist mode on both bands (and the LAN MAC filter for wired
+# devices): a blocked device cannot join Wi-Fi at all.
+ROUTER_URL = os.environ.get("ROUTER_URL", "").strip().rstrip("/")
+ROUTER_USER = os.environ.get("ROUTER_USER", "").strip()
+ROUTER_PASSWORD = os.environ.get("ROUTER_PASSWORD", "")
+ROUTER_SSIDS = ("SSID-1", "SSID-5")
+ROUTER_WLAN_PAGE = "html/bbsp/wlanmacfilter/wlanmacfilter.asp"
+ROUTER_LAN_PAGE = "html/bbsp/macfilter/macfilter.asp"
+ROUTER_LOGIN_BACKOFF = 600   # the router locks the account after 3 bad logins
+ROUTER_CACHE_SECONDS = 20
+MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+_ROUTER_LOCK = threading.Lock()
+_ROUTER_STATE = {"login_failed_at": 0.0, "model": ""}
+
+class RouterError(Exception):
+    pass
+
+def _unjs(value):
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), value)
+
+class RouterSession:
+    def __init__(self):
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.opener.addheaders = [("User-Agent", "Mozilla/5.0"), ("Referer", ROUTER_URL + "/")]
+
+    def request(self, path, fields=None, timeout=10):
+        body = None
+        if fields is not None:
+            body = urllib.parse.urlencode(fields).encode() if isinstance(fields, dict) else fields
+        with self.opener.open(ROUTER_URL + "/" + path.lstrip("/"), data=body, timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+
+    def __enter__(self):
+        if not (ROUTER_URL and ROUTER_USER and ROUTER_PASSWORD):
+            raise RouterError("Router login is not configured on the server.")
+        wait = ROUTER_LOGIN_BACKOFF - (time.time() - _ROUTER_STATE["login_failed_at"])
+        if wait > 0:
+            raise RouterError(f"Router login failed recently; next try in {int(wait // 60) + 1} min.")
+        try:
+            if not _ROUTER_STATE["model"]:
+                m = re.search(r"ProductName = '([^']+)'", self.request("/"))
+                _ROUTER_STATE["model"] = _unjs(m.group(1)) if m else "Router"
+            token = self.request("/asp/GetRandCount.asp", b"").strip().lstrip("﻿")
+            host = urllib.parse.urlparse(ROUTER_URL).hostname
+            self.jar.set_cookie(http.cookiejar.Cookie(0, "Cookie", "body:Language:english:id=-1", None, False,
+                                                      host, False, False, "/", True, False, None, False, None, None, {}))
+            page = self.request("/login.cgi", {"UserName": ROUTER_USER,
+                                               "PassWord": base64.b64encode(ROUTER_PASSWORD.encode()).decode(),
+                                               "Language": "english", "x.X_HW_Token": token})
+        except (OSError, ValueError) as exc:
+            raise RouterError(f"Router unreachable: {exc}")
+        if "index.asp" not in page:
+            _ROUTER_STATE["login_failed_at"] = time.time()
+            raise RouterError("Router rejected the login. Check ROUTER_USER / ROUTER_PASSWORD.")
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            token = self.request("/html/ssmp/common/GetRandToken.asp", b"").strip().lstrip("﻿")
+            self.request("/logout.cgi?RequestFile=html/logout.html", {"x.X_HW_Token": token}, timeout=5)
+        except OSError:
+            pass
+        return False
+
+    def page_token(self, html):
+        m = re.search(r'id="hwonttoken" value="([^"]+)"', html)
+        if not m:
+            raise RouterError("Router page had no form token.")
+        return m.group(1)
+
+    def devices(self):
+        html = self.request("/html/bbsp/common/GetLanUserDevInfo.asp", b"")
+        rows = {}
+        for args in re.findall(r"new USERDevice\(([^)]*)\)", html):
+            f = [_unjs(x) for x in re.findall(r'"([^"]*)"', args)]
+            if len(f) < 16:
+                continue
+            mac = f[2].lower()
+            if mac in rows or not MAC_RE.match(mac):
+                continue
+            port = f[3]
+            band = "2.4 GHz" if port == "SSID1" else "5 GHz" if port == "SSID5" else ("Wired" if port.startswith("LAN") else port)
+            rows[mac] = {
+                "mac": mac,
+                "ipv4": "" if f[1] in ("", "--") else f[1],
+                "hostname": "" if f[9] in ("", "--") else f[9],
+                "alias": "" if f[13] in ("", "--") else f[13],
+                "online": f[6].lower() == "online",
+                "port": port,
+                "band": band,
+                "wired": port.startswith("LAN"),
+                "connected_for": f[8] if f[6].lower() == "online" else "",
+                "dhcp_vendor": f[5],
+            }
+        return list(rows.values())
+
+    def _filter(self, page):
+        html = self.request("/" + page)
+        if page == ROUTER_WLAN_PAGE:
+            entries = [{"domain": _unjs(d), "ssid": _unjs(ss), "name": _unjs(n), "mac": _unjs(m).lower()}
+                       for d, ss, n, m in re.findall(r'new stMacFilter\("([^"]*)","([^"]*)","([^"]*)","([^"]*)"\)', html)]
+            policies = re.findall(r'stAttachConf\("[^"]+","(\d)"\)', html)
+        else:
+            entries = [{"domain": _unjs(d), "mac": _unjs(m).lower(), "name": _unjs(n)}
+                       for d, m, n in re.findall(r'new stMacFilter\("([^"]*)","([^"]*)","([^"]*)"\)', html)]
+            policies = re.findall(r"var Mode = '(\d*)'", html)
+        enabled = (re.search(r"var enableFilter = '(\d*)'", html) or [None, ""])[1] == "1"
+        return {"html": html, "entries": entries, "policies": policies, "enabled": enabled}
+
+    def blocked_macs(self):
+        macs = {e["mac"] for e in self._filter(ROUTER_WLAN_PAGE)["entries"]}
+        macs |= {e["mac"] for e in self._filter(ROUTER_LAN_PAGE)["entries"]}
+        return macs
+
+    def block(self, mac, name, wired):
+        name = re.sub(r"[^A-Za-z0-9 ._-]", "", name or "")[:30] or "blocked"
+        wlan = self._filter(ROUTER_WLAN_PAGE)
+        # Never touch a filter that is in whitelist mode: adding to it would
+        # allow only the listed devices and cut everyone else off.
+        if any(p != "0" for p in wlan["policies"]):
+            raise RouterError("The router's Wi-Fi MAC filter is in whitelist mode; not changing it.")
+        have = {e["ssid"] for e in wlan["entries"] if e["mac"] == mac}
+        for ssid in ROUTER_SSIDS:
+            if ssid in have:
+                continue
+            self.request("/add.cgi?x=InternetGatewayDevice.X_HW_Security.WLANMacFilter&RequestFile=" + ROUTER_WLAN_PAGE,
+                         {"x.SourceMACAddress": mac, "x.SSIDName": ssid, "x.DeviceName": name, "x.Enable": "1",
+                          "x.X_HW_Token": self.page_token(self.request("/" + ROUTER_WLAN_PAGE))})
+        if not wlan["enabled"]:
+            self.request("/set.cgi?x=InternetGatewayDevice.X_HW_Security&RequestFile=" + ROUTER_WLAN_PAGE,
+                         {"x.WlanMacFilterRight": "1", "x.X_HW_Token": self.page_token(self.request("/" + ROUTER_WLAN_PAGE))})
+        if wired:
+            lan = self._filter(ROUTER_LAN_PAGE)
+            if any(p != "0" for p in lan["policies"]):
+                raise RouterError("The router's LAN MAC filter is in whitelist mode; not changing it.")
+            if not any(e["mac"] == mac for e in lan["entries"]):
+                self.request("/add.cgi?x=InternetGatewayDevice.X_HW_Security.MacFilter&RequestFile=" + ROUTER_LAN_PAGE,
+                             {"x.SourceMACAddress": mac, "x.DeviceAlias": name,
+                              "x.X_HW_Token": self.page_token(lan["html"])})
+            if not lan["enabled"]:
+                self.request("/set.cgi?x=InternetGatewayDevice.X_HW_Security&RequestFile=" + ROUTER_LAN_PAGE,
+                             {"x.MacFilterRight": "1", "x.X_HW_Token": self.page_token(self.request("/" + ROUTER_LAN_PAGE))})
+        after = {e["ssid"] for e in self._filter(ROUTER_WLAN_PAGE)["entries"] if e["mac"] == mac}
+        if not set(ROUTER_SSIDS) <= after:
+            raise RouterError("The router did not accept the block (its filter holds at most 8 devices).")
+
+    def unblock(self, mac):
+        for page, cls in ((ROUTER_WLAN_PAGE, "WLANMacFilter"), (ROUTER_LAN_PAGE, "MacFilter")):
+            f = self._filter(page)
+            mine = [e["domain"] for e in f["entries"] if e["mac"] == mac]
+            if mine:
+                fields = {d: "" for d in mine}
+                fields["x.X_HW_Token"] = self.page_token(f["html"])
+                self.request(f"/del.cgi?x=InternetGatewayDevice.X_HW_Security.{cls}&RequestFile=" + page, fields)
+            rest = self._filter(page)
+            if not rest["entries"] and rest["enabled"]:
+                key = "x.WlanMacFilterRight" if page == ROUTER_WLAN_PAGE else "x.MacFilterRight"
+                self.request("/set.cgi?x=InternetGatewayDevice.X_HW_Security&RequestFile=" + page,
+                             {key: "0", "x.X_HW_Token": self.page_token(rest["html"])})
+        if mac in self.blocked_macs():
+            raise RouterError("The router still lists this device as blocked.")
+
+def _pihole_network_devices():
+    """MAC -> {'ipv6': [...], 'vendor': str} from Pi-hole's network table."""
+    out = {}
+    j = _ph_get("/network/devices?max_devices=150&max_addresses=12") or {}
+    cutoff = time.time() - 86400
+    for d in j.get("devices", []) if isinstance(j, dict) else []:
+        mac = str(d.get("hwaddr", "")).lower()
+        if not MAC_RE.match(mac):
+            continue
+        v6 = []
+        for ip in d.get("ips", []):
+            addr = str(ip.get("ip", ""))
+            if ":" in addr and float(ip.get("lastSeen") or 0) >= cutoff:
+                v6.append(addr)
+        out[mac] = {"ipv6": v6, "vendor": str(d.get("macVendor") or "")}
+    return out
+
+def _neighbor_ipv6():
+    out = {}
+    for line in sh("ip -6 neigh show 2>/dev/null").splitlines():
+        m = re.match(r"^(\S+) dev \S+ lladdr ([0-9a-f:]{17}) (\S+)", line.strip())
+        if m and m.group(3) not in ("FAILED", "INCOMPLETE"):
+            out.setdefault(m.group(2).lower(), []).append(m.group(1))
+    return out
+
+def _sort_ipv6(addrs):
+    """Global addresses first, then unique-local, then link-local; no duplicates."""
+    def rank(a):
+        a = a.lower()
+        return 2 if a.startswith("fe80") else 1 if a.startswith(("fc", "fd")) else 0
+    return sorted(dict.fromkeys(addrs), key=lambda a: (rank(a), a))
+
+def _server_macs():
+    try:
+        links = json.loads(subprocess.run(["ip", "-j", "link", "show"], capture_output=True, text=True, timeout=3).stdout or "[]")
+        return {str(l.get("address", "")).lower() for l in links if MAC_RE.match(str(l.get("address", "")).lower())}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return set()
+
+def _router_devices():
+    with _ROUTER_LOCK, RouterSession() as r:
+        devices = r.devices()
+        blocked = r.blocked_macs()
+    ph = cached("pihole_network_devices", 60, _pihole_network_devices)
+    neigh = _neighbor_ipv6()
+    server = _server_macs()
+    known = set()
+    for d in devices:
+        known.add(d["mac"])
+        extra = ph.get(d["mac"], {})
+        d["ipv6"] = _sort_ipv6(neigh.get(d["mac"], []) + extra.get("ipv6", []))
+        d["vendor"] = extra.get("vendor", "")
+        d["name"] = d["alias"] or d["hostname"] or d["vendor"] or ""
+        d["blocked"] = d["mac"] in blocked
+        d["is_server"] = d["mac"] in server
+    # A blocked device may drop out of the router's list; keep it visible so
+    # it can still be unblocked.
+    for mac in blocked - known:
+        extra = ph.get(mac, {})
+        devices.append({"mac": mac, "ipv4": "", "hostname": "", "alias": "", "online": False, "port": "",
+                        "band": "", "wired": False, "connected_for": "", "dhcp_vendor": "",
+                        "ipv6": _sort_ipv6(extra.get("ipv6", [])), "vendor": extra.get("vendor", ""),
+                        "name": extra.get("vendor", ""), "blocked": True, "is_server": mac in server})
+    def ipkey(d):
+        try:
+            return tuple(int(x) for x in d["ipv4"].split("."))
+        except ValueError:
+            return (999,)
+    devices.sort(key=lambda d: (not d["blocked"], not d["online"], ipkey(d)))
+    return {"ok": True, "router": _ROUTER_STATE["model"] or "Router", "devices": devices,
+            "online": sum(1 for d in devices if d["online"]), "blocked": len(blocked),
+            "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+
+def router_devices(fresh=False):
+    if fresh:
+        _CACHE.pop("router_devices", None)
+    try:
+        return cached("router_devices", ROUTER_CACHE_SECONDS, _router_devices)
+    except RouterError as exc:
+        return {"ok": False, "error": str(exc), "devices": []}
+
+def router_set_blocked(mac, block, name=""):
+    mac = (mac or "").strip().lower().replace("-", ":")
+    if not MAC_RE.match(mac):
+        raise RouterError("Invalid MAC address.")
+    if block and mac in _server_macs():
+        raise RouterError("Refusing to block the server itself.")
+    with _ROUTER_LOCK, RouterSession() as r:
+        if block:
+            wired = any(d["mac"] == mac and d["wired"] for d in r.devices())
+            r.block(mac, name, wired)
+        else:
+            r.unblock(mac)
+    _CACHE.pop("router_devices", None)
 
 # --- Server IP addresses (IPv4 and IPv6) ---
 # Interface name prefix -> what the address is for. Docker bridges are left out.
@@ -5242,6 +5504,27 @@ def api_overview():
     values["version"] = VERSION
     values["ok"] = True
     return jsonify(values)
+
+@app.route("/api/v1/router/devices")
+def api_router_devices():
+    return jsonify(router_devices(fresh=request.args.get("fresh") == "1"))
+
+@app.route("/api/v1/router/block", methods=["POST"])
+def api_router_block():
+    data = _api_json()
+    try:
+        router_set_blocked(data.get("mac"), True, str(data.get("name", "")))
+    except RouterError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify(router_devices(fresh=True))
+
+@app.route("/api/v1/router/unblock", methods=["POST"])
+def api_router_unblock():
+    try:
+        router_set_blocked(_api_json().get("mac"), False)
+    except RouterError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify(router_devices(fresh=True))
 
 @app.route("/api/v1/ips")
 def api_ips():
