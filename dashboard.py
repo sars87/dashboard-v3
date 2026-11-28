@@ -1,9 +1,9 @@
 
 from flask import Flask, request, redirect, session, render_template_string, jsonify
-import os, subprocess, socket, re, json, urllib.request, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar
+import os, subprocess, socket, re, json, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, quote
-from datetime import datetime
+from datetime import datetime, timedelta
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 app = Flask(__name__)
@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v12.6"
+VERSION = "v12.8"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -106,6 +106,9 @@ _ROUTER_STATE = {"login_failed_at": 0.0, "model": ""}
 class RouterError(Exception):
     pass
 
+class RouterSessionExpired(RouterError):
+    """The router dropped our login (it answers 403); log in again."""
+
 def _unjs(value):
     return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), value)
 
@@ -114,13 +117,20 @@ class RouterSession:
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
         self.opener.addheaders = [("User-Agent", "Mozilla/5.0"), ("Referer", ROUTER_URL + "/")]
+        self.logged_in = False
 
     def request(self, path, fields=None, timeout=10):
         body = None
         if fields is not None:
             body = urllib.parse.urlencode(fields).encode() if isinstance(fields, dict) else fields
-        with self.opener.open(ROUTER_URL + "/" + path.lstrip("/"), data=body, timeout=timeout) as r:
-            return r.read().decode("utf-8", "replace")
+        try:
+            with self.opener.open(ROUTER_URL + "/" + path.lstrip("/"), data=body, timeout=timeout) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403 and self.logged_in:
+                self.logged_in = False
+                raise RouterSessionExpired("Router session expired.")
+            raise
 
     def __enter__(self):
         if not (ROUTER_URL and ROUTER_USER and ROUTER_PASSWORD):
@@ -144,9 +154,13 @@ class RouterSession:
         if "index.asp" not in page:
             _ROUTER_STATE["login_failed_at"] = time.time()
             raise RouterError("Router rejected the login. Check ROUTER_USER / ROUTER_PASSWORD.")
+        self.logged_in = True
         return self
 
     def __exit__(self, *exc):
+        if not self.logged_in:
+            return False
+        self.logged_in = False
         try:
             token = self.request("/html/ssmp/common/GetRandToken.asp", b"").strip().lstrip("﻿")
             self.request("/logout.cgi?RequestFile=html/logout.html", {"x.X_HW_Token": token}, timeout=5)
@@ -185,6 +199,35 @@ class RouterSession:
                 "dhcp_vendor": f[5],
             }
         return list(rows.values())
+
+    def wifi_stations(self):
+        """MAC -> Wi-Fi link details (signal, link speed, standard) for associated stations."""
+        html = _unjs(self.request("/html/amp/wlaninfo/getassociateddeviceinfo.asp", b""))
+        out = {}
+        for args in re.findall(r"new stAssociatedDevice\(([^)]*)\)", html):
+            f = re.findall(r'"([^"]*)"', args)
+            if len(f) < 10:
+                continue
+            idx = re.search(r"WLANConfiguration\.(\d+)\.", f[0])
+            out[f[1].lower()] = {
+                "band": "5 GHz" if idx and int(idx.group(1)) >= 5 else "2.4 GHz",
+                "connected_seconds": _inum(f[2]),
+                # Rates are the PHY link speed, not traffic: TxRate is router -> device.
+                "down_rate_mbps": _inum(f[4]),
+                "up_rate_mbps": _inum(f[3]),
+                "rssi_dbm": _inum(f[5]),
+                "snr_db": _inum(f[7]),
+                "quality": _inum(f[8]),
+                "mode": f[9],
+            }
+        return out
+
+    def wan_counters(self):
+        """(bytes sent, bytes received) of the PPPoE link; 32-bit counters that wrap."""
+        f = [_unjs(x) for x in re.findall(r'"([^"]*)"', self.request("/html/bbsp/common/get_wan_list_pppwanstat.asp", b""))]
+        if len(f) < 3:
+            raise RouterError("Router gave no WAN counters.")
+        return int(f[1]), int(f[2])
 
     def _filter(self, page):
         html = self.request("/" + page)
@@ -252,6 +295,40 @@ class RouterSession:
         if mac in self.blocked_macs():
             raise RouterError("The router still lists this device as blocked.")
 
+# One shared router login. The router allows a single admin session, so every
+# caller reuses it; it is logged out after ROUTER_IDLE_SECONDS without use.
+ROUTER_IDLE_SECONDS = 45
+_ROUTER_HUB = {"s": None, "last": 0.0}
+
+def _router_hub_close():
+    s, _ROUTER_HUB["s"] = _ROUTER_HUB["s"], None
+    if s is not None:
+        s.__exit__(None, None, None)
+
+def router_call(fn):
+    """Run fn(session) on the shared router login, logging in again once if it expired."""
+    with _ROUTER_LOCK:
+        for attempt in (0, 1):
+            if _ROUTER_HUB["s"] is None:
+                _ROUTER_HUB["s"] = RouterSession().__enter__()
+            try:
+                result = fn(_ROUTER_HUB["s"])
+                _ROUTER_HUB["last"] = time.time()
+                return result
+            except RouterSessionExpired:
+                _ROUTER_HUB["s"] = None
+                if attempt:
+                    raise
+            except OSError:
+                _router_hub_close()
+                raise
+
+def _router_hub_reap():
+    if _ROUTER_HUB["s"] is not None and time.time() - _ROUTER_HUB["last"] > ROUTER_IDLE_SECONDS:
+        with _ROUTER_LOCK:
+            if _ROUTER_HUB["s"] is not None and time.time() - _ROUTER_HUB["last"] > ROUTER_IDLE_SECONDS:
+                _router_hub_close()
+
 def _pihole_network_devices():
     """MAC -> {'ipv6': [...], 'vendor': str} from Pi-hole's network table."""
     out = {}
@@ -292,9 +369,13 @@ def _server_macs():
         return set()
 
 def _router_devices():
-    with _ROUTER_LOCK, RouterSession() as r:
-        devices = r.devices()
-        blocked = r.blocked_macs()
+    def fetch(r):
+        try:
+            wifi = r.wifi_stations()
+        except (OSError, ValueError):
+            wifi = {}
+        return r.devices(), r.blocked_macs(), wifi
+    devices, blocked, wifi = router_call(fetch)
     ph = cached("pihole_network_devices", 60, _pihole_network_devices)
     neigh = _neighbor_ipv6()
     server = _server_macs()
@@ -307,6 +388,7 @@ def _router_devices():
         d["name"] = d["alias"] or d["hostname"] or d["vendor"] or ""
         d["blocked"] = d["mac"] in blocked
         d["is_server"] = d["mac"] in server
+        d["wifi"] = wifi.get(d["mac"])
     # A blocked device may drop out of the router's list; keep it visible so
     # it can still be unblocked.
     for mac in blocked - known:
@@ -314,7 +396,7 @@ def _router_devices():
         devices.append({"mac": mac, "ipv4": "", "hostname": "", "alias": "", "online": False, "port": "",
                         "band": "", "wired": False, "connected_for": "", "dhcp_vendor": "",
                         "ipv6": _sort_ipv6(extra.get("ipv6", [])), "vendor": extra.get("vendor", ""),
-                        "name": extra.get("vendor", ""), "blocked": True, "is_server": mac in server})
+                        "name": extra.get("vendor", ""), "blocked": True, "is_server": mac in server, "wifi": None})
     def ipkey(d):
         try:
             return tuple(int(x) for x in d["ipv4"].split("."))
@@ -339,13 +421,329 @@ def router_set_blocked(mac, block, name=""):
         raise RouterError("Invalid MAC address.")
     if block and mac in _server_macs():
         raise RouterError("Refusing to block the server itself.")
-    with _ROUTER_LOCK, RouterSession() as r:
+    def change(r):
         if block:
             wired = any(d["mac"] == mac and d["wired"] for d in r.devices())
             r.block(mac, name, wired)
         else:
             r.unblock(mac)
+    router_call(change)
     _CACHE.pop("router_devices", None)
+
+# --- Router / ONU status (fiber signal, hardware, WAN) ---
+ROUTER_STATUS_SECONDS = 60
+ROUTER_HISTORY_FILE = "/home/saif/.dashboard_router_history.json"
+ROUTER_SAMPLE_SECONDS = 600
+ROUTER_HISTORY_DAYS = 7
+ROUTER_RX_WARN = -25.0      # dBm: alert when the received fiber signal drops below this
+ROUTER_NOTIFY_BIN = "/usr/local/bin/tg_notify.sh"
+_ROUTER_HISTORY_LOCK = threading.Lock()
+_ROUTER_ALERT = {"level": "ok"}
+
+def _js_args(html, ctor):
+    """Quoted arguments of the first `new ctor(...)` in a router page."""
+    m = re.search(r"new " + ctor + r"\((.*?)\)\s*,\s*null\)", html, re.S)
+    return [_unjs(x) for x in re.findall(r'"([^"]*)"', m.group(1))] if m else []
+
+def _js_var(html, name):
+    m = re.search(r"var " + name + r"\s*=\s*'([^']*)'", html)
+    return _unjs(m.group(1)) if m else ""
+
+def _fnum(value):
+    try:
+        return float(str(value).strip())
+    except ValueError:
+        return None
+
+def _inum(value):
+    v = _fnum(value)
+    return int(v) if v is not None else None
+
+def _is_private_v4(addr):
+    try:
+        ip = ipaddress.ip_address(addr)
+        return ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10")
+    except ValueError:
+        return False
+
+def _signal_level(value, low, high, warn=None):
+    if value is None:
+        return "unknown"
+    if value < low or value > high:
+        return "bad"
+    if warn is not None and value < warn:
+        return "warn"
+    return "ok"
+
+def _router_status_from(s):
+    optic = s.request("/html/amp/opticinfo/opticinfo.asp")
+    dev = s.request("/html/ssmp/deviceinfo/deviceinfo.asp")
+    wan_js = s.request("/html/bbsp/common/wan_list_cache_wan.asp", b"")
+    ont = s.request("/html/bbsp/common/ontstate.asp")
+
+    o = _js_args(optic, "stOpticInfo")
+    st = _js_args(optic, "stStats")
+    ref = _js_var(optic, "opticTxRxRef")       # '0.5 to 5.0dBm:-27.0 to -8.0dBm'
+    rng = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", ref)]
+    tx_range = tuple(rng[0:2]) if len(rng) >= 4 else (0.5, 5.0)
+    rx_range = tuple(rng[2:4]) if len(rng) >= 4 else (-27.0, -8.0)
+    rx = _fnum(o[3]) if len(o) > 3 else None
+    tx = _fnum(o[2]) if len(o) > 2 else None
+    volt = _inum(o[4]) if len(o) > 4 else None
+    ont_state = (re.search(r'new OntStateInfo\("[^"]*","[^"]*","([^"]*)"\)', ont) or [None, ""])[1]
+    fiber = {
+        "rx_dbm": rx, "tx_dbm": tx,
+        "rx_range": list(rx_range), "tx_range": list(tx_range), "rx_warn": ROUTER_RX_WARN,
+        "rx_level": _signal_level(rx, *rx_range, warn=ROUTER_RX_WARN),
+        "tx_level": _signal_level(tx, *tx_range),
+        "temperature_c": _inum(o[5]) if len(o) > 5 else None,
+        "voltage_v": round(volt / 1000, 2) if volt else None,
+        "bias_ma": _inum(o[6]) if len(o) > 6 else None,
+        "module_vendor": o[9].strip() if len(o) > 9 else "",
+        "wavelength_tx_nm": _inum(o[12]) if len(o) > 12 else None,
+        "wavelength_rx_nm": _inum(o[13]) if len(o) > 13 else None,
+        "pon_mode": _js_var(optic, "ontPonMode").upper(),
+        "ont_state": ont_state,
+        "online": ont_state.upper().startswith("O5"),
+        "link_seconds": _inum(_js_var(optic, "LinkTime")),
+        "tx_bytes": _inum(st[4]) if len(st) > 7 else None,
+        "rx_bytes": _inum(st[5]) if len(st) > 7 else None,
+    }
+
+    d = _js_args(dev, "stDeviceInfo")
+    device = {
+        "model": d[4] if len(d) > 4 else _ROUTER_STATE["model"],
+        "hardware": d[2] if len(d) > 2 else "",
+        "firmware": d[3] if len(d) > 3 else "",
+        "vendor": d[5] if len(d) > 5 else "",
+        "firmware_date": d[6].strip() if len(d) > 6 else "",
+        "mac": d[7].lower() if len(d) > 7 else "",
+        "description": d[8] if len(d) > 8 else "",
+        "uptime_seconds": _inum(_js_var(dev, "dev_uptime")),
+        "cpu_pct": _inum(_js_var(dev, "cpuUsed").rstrip("%")),
+        "mem_pct": _inum(_js_var(dev, "memUsed").rstrip("%")),
+    }
+
+    # WanPPP arguments follow the router's own constructor order. The PPPoE
+    # username and password (indexes 19 and 20) are deliberately never read.
+    w = _js_args(wan_js, "WanPPP")
+    wan = {}
+    if len(w) > 40:
+        wan = {
+            "type": "PPPoE", "name": w[8], "status": w[12] or w[5], "last_error": w[6],
+            "ipv4": w[14], "gateway": w[15], "dns": [x for x in w[18].split(",") if x],
+            "vlan": w[23], "mtu": w[37], "bras": w[38], "uptime_seconds": _inum(w[40]),
+            "private_ip": _is_private_v4(w[14]),
+        }
+    return {"ok": True, "fiber": fiber, "device": device, "wan": wan,
+            "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+
+def _router_status():
+    data = router_call(_router_status_from)
+    _record_router_usage(data.get("fiber", {}))
+    _record_router_sample(data)
+    return data
+
+def load_router_history():
+    try:
+        with open(ROUTER_HISTORY_FILE) as f:
+            rows = json.load(f)
+        return rows if isinstance(rows, list) else []
+    except (OSError, ValueError):
+        return []
+
+def _record_router_sample(data):
+    f = data.get("fiber", {})
+    if f.get("rx_dbm") is None:
+        return
+    now = time.time()
+    with _ROUTER_HISTORY_LOCK:
+        rows = load_router_history()
+        if rows and now - rows[-1].get("t", 0) < ROUTER_SAMPLE_SECONDS / 2:
+            return
+        rows.append({"t": int(now), "rx": f["rx_dbm"], "tx": f.get("tx_dbm"), "temp": f.get("temperature_c")})
+        cutoff = now - ROUTER_HISTORY_DAYS * 86400
+        rows = [r for r in rows if r.get("t", 0) >= cutoff]
+        tmp = ROUTER_HISTORY_FILE + ".tmp"
+        try:
+            with open(tmp, "w") as fh:
+                json.dump(rows, fh)
+            os.replace(tmp, ROUTER_HISTORY_FILE)
+        except OSError:
+            pass
+    _check_router_alert(f)
+
+def _router_notify(text):
+    try:
+        subprocess.Popen([ROUTER_NOTIFY_BIN, text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+def _check_router_alert(f):
+    level = "down" if not f.get("online") else ("weak" if f.get("rx_level") in ("warn", "bad") else "ok")
+    prev = _ROUTER_ALERT["level"]
+    _ROUTER_ALERT["level"] = level
+    if level == prev:
+        return
+    if level == "weak":
+        _router_notify(f"Fiber signal weak: Rx {f['rx_dbm']} dBm (normal {f['rx_range'][0]} to {f['rx_range'][1]})")
+    elif level == "down":
+        _router_notify(f"Fiber link DOWN (ONU state {f.get('ont_state') or 'unknown'})")
+    elif prev in ("weak", "down"):
+        _router_notify(f"Fiber signal back to normal: Rx {f['rx_dbm']} dBm")
+
+def router_status(fresh=False):
+    if fresh:
+        _CACHE.pop("router_status", None)
+    try:
+        data = dict(cached("router_status", ROUTER_STATUS_SECONDS, _router_status))
+    except RouterError as exc:
+        data = {"ok": False, "error": str(exc)}
+    except (OSError, ValueError) as exc:
+        data = {"ok": False, "error": f"Router status failed: {exc}"}
+    data["router"] = _ROUTER_STATE["model"] or "Router"
+    return data
+
+def router_history(hours=24):
+    cutoff = time.time() - max(1, min(hours, ROUTER_HISTORY_DAYS * 24)) * 3600
+    return [r for r in load_router_history() if r.get("t", 0) >= cutoff]
+
+def router_sampler():
+    time.sleep(30)
+    while True:
+        if ROUTER_URL and ROUTER_USER and ROUTER_PASSWORD:
+            router_status(fresh=True)
+        time.sleep(ROUTER_SAMPLE_SECONDS)
+
+# --- Router traffic: live speed (while someone watches) and usage history ---
+ROUTER_LIVE_INTERVAL = 2.0
+ROUTER_LIVE_KEEP = 20          # seconds one viewer request keeps live polling on
+ROUTER_LIVE_POINTS = 90
+ROUTER_MAX_BYTES_PER_SEC = 2.5e8   # above 2 Gb/s a delta is a counter reset, not traffic
+_ROUTER_LIVE = {"wanted": 0.0, "prev": None, "points": [], "error": ""}
+_ROUTER_LIVE_LOCK = threading.Lock()
+
+ROUTER_USAGE_FILE = "/home/saif/.dashboard_router_usage.json"
+ROUTER_USAGE_DAYS = 90
+_ROUTER_USAGE_LOCK = threading.Lock()
+
+def _router_live_tick():
+    try:
+        sent, recv = router_call(lambda s: s.wan_counters())
+    except (RouterError, OSError, ValueError) as exc:
+        with _ROUTER_LIVE_LOCK:
+            _ROUTER_LIVE["error"] = str(exc)
+            _ROUTER_LIVE["prev"] = None
+        return
+    now = time.time()
+    with _ROUTER_LIVE_LOCK:
+        prev = _ROUTER_LIVE["prev"]
+        _ROUTER_LIVE["prev"] = (now, sent, recv)
+        _ROUTER_LIVE["error"] = ""
+        if not prev:
+            return
+        dt = now - prev[0]
+        up = ((sent - prev[1]) % 2 ** 32) / dt if dt > 0 else -1
+        down = ((recv - prev[2]) % 2 ** 32) / dt if dt > 0 else -1
+        if 0 <= up <= ROUTER_MAX_BYTES_PER_SEC and 0 <= down <= ROUTER_MAX_BYTES_PER_SEC:
+            pts = _ROUTER_LIVE["points"]
+            pts.append({"t": round(now, 1), "down_bps": int(down * 8), "up_bps": int(up * 8)})
+            del pts[:-ROUTER_LIVE_POINTS]
+
+def router_live_loop():
+    while True:
+        time.sleep(ROUTER_LIVE_INTERVAL)
+        if time.time() - _ROUTER_LIVE["wanted"] < ROUTER_LIVE_KEEP:
+            _router_live_tick()
+        elif _ROUTER_LIVE["prev"] is not None:
+            with _ROUTER_LIVE_LOCK:
+                _ROUTER_LIVE["prev"] = None
+                _ROUTER_LIVE["points"] = []
+        _router_hub_reap()
+
+def router_live():
+    """Whole-router speed. Each call keeps sampling on for ROUTER_LIVE_KEEP seconds."""
+    _ROUTER_LIVE["wanted"] = time.time()
+    with _ROUTER_LIVE_LOCK:
+        pts = list(_ROUTER_LIVE["points"])
+        err = _ROUTER_LIVE["error"]
+    last = pts[-1] if pts else {}
+    return {"ok": not err, "error": err, "interval": ROUTER_LIVE_INTERVAL, "points": pts,
+            "down_bps": last.get("down_bps"), "up_bps": last.get("up_bps"),
+            "peak_down_bps": max((p["down_bps"] for p in pts), default=None),
+            "peak_up_bps": max((p["up_bps"] for p in pts), default=None),
+            "starting": not pts and not err}
+
+def load_router_usage():
+    try:
+        with open(ROUTER_USAGE_FILE) as f:
+            u = json.load(f)
+        if isinstance(u, dict) and isinstance(u.get("hours"), dict):
+            return u
+    except (OSError, ValueError):
+        pass
+    return {"hours": {}, "last": None}
+
+def _record_router_usage(f):
+    """Add the fiber byte counters' growth since the last reading to the current hour."""
+    rx, tx = f.get("rx_bytes"), f.get("tx_bytes")
+    if not isinstance(rx, int) or not isinstance(tx, int):
+        return
+    with _ROUTER_USAGE_LOCK:
+        u = load_router_usage()
+        last = u.get("last") or {}
+        if "rx" in last:
+            d_rx, d_tx = rx - last["rx"], tx - last["tx"]
+            if d_rx < 0 or d_tx < 0:          # the router restarted and its counters reset
+                d_rx, d_tx = rx, tx
+            if d_rx or d_tx:
+                key = datetime.now().strftime("%Y-%m-%d %H")
+                cur = u["hours"].get(key, [0, 0])
+                u["hours"][key] = [cur[0] + d_rx, cur[1] + d_tx]
+        u["last"] = {"rx": rx, "tx": tx, "t": int(time.time())}
+        cutoff = (datetime.now() - timedelta(days=ROUTER_USAGE_DAYS)).strftime("%Y-%m-%d %H")
+        u["hours"] = {k: v for k, v in u["hours"].items() if k >= cutoff}
+        tmp = ROUTER_USAGE_FILE + ".tmp"
+        try:
+            with open(tmp, "w") as fh:
+                json.dump(u, fh)
+            os.replace(tmp, ROUTER_USAGE_FILE)
+        except OSError:
+            pass
+
+def router_usage(days=30):
+    days = max(1, min(int(days), ROUTER_USAGE_DAYS))
+    hours = load_router_usage()["hours"]
+    now = datetime.now()
+    first = min(hours) if hours else None
+    hourly = []
+    for i in range(47, -1, -1):
+        key = (now - timedelta(hours=i)).strftime("%Y-%m-%d %H")
+        if first and key >= first:
+            v = hours.get(key, [0, 0])
+            hourly.append({"hour": key, "down": v[0], "up": v[1]})
+    per_day = {}
+    for k, v in hours.items():
+        d = per_day.setdefault(k[:10], [0, 0])
+        d[0] += v[0]
+        d[1] += v[1]
+    daily = []
+    for i in range(days - 1, -1, -1):
+        key = (now - timedelta(days=i)).strftime("%Y-%m-%d")
+        if first and key >= first[:10]:
+            v = per_day.get(key, [0, 0])
+            daily.append({"day": key, "down": v[0], "up": v[1]})
+    def total(keys):
+        return {"down": sum(per_day[k][0] for k in keys), "up": sum(per_day[k][1] for k in keys)}
+    today = now.strftime("%Y-%m-%d")
+    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    month = now.strftime("%Y-%m")
+    last30 = (now - timedelta(days=29)).strftime("%Y-%m-%d")
+    return {"ok": True, "tracking_since": first, "hourly": hourly, "daily": daily,
+            "today": total([k for k in per_day if k == today]),
+            "yesterday": total([k for k in per_day if k == yesterday]),
+            "month": total([k for k in per_day if k.startswith(month)]),
+            "last_30_days": total([k for k in per_day if k >= last30])}
 
 # --- Server IP addresses (IPv4 and IPv6) ---
 # Interface name prefix -> what the address is for. Docker bridges are left out.
@@ -2932,8 +3330,169 @@ HTML = '''
         .ip-copy { font-size:11px; font-weight:700; border:1px solid var(--border, rgba(0,0,0,0.12)); background:transparent; color:var(--text); border-radius:8px; padding:3px 9px; cursor:pointer; }
         .ip-copy.done { color:#0e8a5c; border-color:#0e8a5c; }
         .ip-note { font-size:12px; color:var(--text-muted); margin-top:6px; word-break:break-all; }
+        /* Router / ONU */
+        .rt-tiles { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:12px; }
+        @media (max-width: 760px) { .rt-tiles { grid-template-columns:repeat(2, minmax(0,1fr)); } }
+        .rt-tile { background:var(--au-card, rgba(255,255,255,0.6)); border:1px solid var(--border, rgba(0,0,0,0.08)); border-radius:16px; padding:12px 14px; min-width:0; border-top:4px solid var(--border, rgba(0,0,0,0.08)); }
+        .rt-tile.ok { border-top-color:#16b67a; } .rt-tile.warn { border-top-color:#f59e0b; } .rt-tile.bad { border-top-color:#ef4444; }
+        .rt-k { font-size:11px; font-weight:700; letter-spacing:.04em; color:var(--text-muted); text-transform:uppercase; }
+        .rt-v { font-size:22px; font-weight:800; color:var(--text); margin-top:2px; font-variant-numeric:tabular-nums; }
+        .rt-s { font-size:12px; color:var(--text-muted); margin-top:2px; }
+        .rt-chart svg { width:100%; height:120px; display:block; }
+        .rt-live { display:flex; gap:24px; margin-bottom:6px; }
+        .rt-usage-tot { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:8px; margin-bottom:8px; }
+        @media (max-width: 520px) { .rt-usage-tot { grid-template-columns:repeat(2, minmax(0,1fr)); } }
+        .rt-usage-tot div { font-size:11px; color:var(--text-muted); }
+        .rt-usage-tot b { display:block; font-size:14px; color:var(--text); font-variant-numeric:tabular-nums; }
+        .rt-seg { float:right; display:inline-flex; border:1px solid var(--border, rgba(0,0,0,0.12)); border-radius:8px; overflow:hidden; }
+        .rt-seg button { font-size:11px; font-weight:700; border:0; background:transparent; color:var(--text-muted); padding:3px 9px; cursor:pointer; }
+        .rt-seg button.on { background:rgba(124,92,255,0.14); color:var(--primary); }
+        .rt-kv { display:flex; gap:10px; padding:6px 0; border-top:1px dashed var(--border, rgba(0,0,0,0.08)); font-size:13px; }
+        .rt-kv:first-child { border-top:none; }
+        .rt-kv b { color:var(--text-muted); font-weight:600; min-width:96px; }
+        .rt-kv span { color:var(--text); font-weight:600; word-break:break-all; font-family:"Geist Mono", ui-monospace, monospace; }
     </style>
     <script>
+function fmtDur(sec) {
+    if (sec == null) return '—';
+    const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+    return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+}
+function fmtGB(b) { return b == null ? '—' : (b / 1e9 >= 1 ? (b / 1e9).toFixed(1) + ' GB' : (b / 1e6).toFixed(0) + ' MB'); }
+function rtEsc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function rtKv(rows) { return rows.filter(r => r[1] !== '' && r[1] != null).map(r => `<div class="rt-kv"><b>${rtEsc(r[0])}</b><span>${rtEsc(r[1])}</span></div>`).join(''); }
+function rtChart(hist, f) {
+    const el = document.getElementById('rt_chart');
+    const pts = (hist || []).filter(p => p.rx != null);
+    document.getElementById('rt_hist_note').textContent = pts.length ? `(${pts.length} samples, every 10 min)` : '';
+    if (pts.length < 2) { el.innerHTML = '<div class="ip-note">Collecting samples… the chart fills in over the next hours.</div>'; return; }
+    const W = 600, H = 120, P = 6;
+    const lo = Math.min(f.rx_range[0], ...pts.map(p => p.rx)) - 1, hi = Math.max(f.rx_warn + 6, ...pts.map(p => p.rx)) + 1;
+    const t0 = pts[0].t, t1 = pts[pts.length - 1].t || t0 + 1;
+    const x = t => P + (W - 2 * P) * (t - t0) / Math.max(1, t1 - t0);
+    const y = v => P + (H - 2 * P) * (hi - v) / (hi - lo);
+    const line = pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p.rx).toFixed(1)}`).join('');
+    const last = pts[pts.length - 1];
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Fiber Rx signal history">
+        <line x1="0" x2="${W}" y1="${y(f.rx_warn)}" y2="${y(f.rx_warn)}" stroke="#f59e0b" stroke-dasharray="4 4" stroke-width="1"/>
+        <text x="${W - 4}" y="${y(f.rx_warn) - 4}" text-anchor="end" font-size="10" fill="#b45309">alert ${f.rx_warn} dBm</text>
+        <path d="${line}" fill="none" stroke="var(--primary, #7c5cff)" stroke-width="2" vector-effect="non-scaling-stroke"/>
+        <circle cx="${x(last.t)}" cy="${y(last.rx)}" r="3" fill="var(--primary, #7c5cff)"/>
+        <text x="4" y="12" font-size="10" fill="currentColor" opacity=".6">${hi.toFixed(0)} dBm</text>
+        <text x="4" y="${H - 4}" font-size="10" fill="currentColor" opacity=".6">${lo.toFixed(0)} dBm</text>
+    </svg>`;
+}
+let _rtBusy = false;
+function loadRouterStatus(fresh) {
+    if (_rtBusy || !document.getElementById('router-section')) return;
+    _rtBusy = true;
+    fetch('/api/router-status' + (fresh ? '?fresh=1' : ''), {credentials: 'same-origin'}).then(r => r.json()).then(j => {
+        const err = document.getElementById('rt_error');
+        document.getElementById('rt_model').textContent = j.router ? '· ' + j.router : '';
+        if (!j.ok) { err.style.display = 'block'; err.textContent = j.error || 'Router unavailable'; return; }
+        err.style.display = 'none';
+        const f = j.fiber || {}, d = j.device || {}, w = j.wan || {};
+        const tile = (id, lvl) => { const t = document.getElementById(id); t.classList.remove('ok', 'warn', 'bad'); if (lvl && lvl !== 'unknown') t.classList.add(lvl); };
+        document.getElementById('rt_rx').textContent = f.rx_dbm != null ? f.rx_dbm.toFixed(2) + ' dBm' : '—';
+        document.getElementById('rt_rx_s').textContent = `normal ${f.rx_range[0]} to ${f.rx_range[1]}`;
+        tile('rt_rx_tile', f.rx_level);
+        document.getElementById('rt_tx').textContent = f.tx_dbm != null ? f.tx_dbm.toFixed(2) + ' dBm' : '—';
+        document.getElementById('rt_tx_s').textContent = `normal ${f.tx_range[0]} to ${f.tx_range[1]}`;
+        tile('rt_tx_tile', f.tx_level);
+        document.getElementById('rt_temp').textContent = f.temperature_c != null ? f.temperature_c + ' °C' : '—';
+        document.getElementById('rt_volt').textContent = [f.voltage_v != null ? f.voltage_v + ' V' : '', f.bias_ma != null ? f.bias_ma + ' mA' : ''].filter(Boolean).join(' · ');
+        document.getElementById('rt_link').textContent = f.online ? fmtDur(f.link_seconds) : 'DOWN';
+        document.getElementById('rt_link_s').textContent = `${f.pon_mode || 'PON'} · state ${f.ont_state || '?'}`;
+        tile('rt_link_tile', f.online ? 'ok' : 'bad');
+        rtChart(j.history, f);
+        document.getElementById('rt_wan').innerHTML = w.status ? rtKv([
+            ['Status', w.status + (w.last_error && w.last_error !== 'ERROR_NONE' ? ' (' + w.last_error + ')' : '')],
+            ['Type', w.type], ['WAN IPv4', w.ipv4 + (w.private_ip ? '  (ISP private / CGNAT)' : '')], ['Gateway', w.gateway],
+            ['DNS', (w.dns || []).join(', ')], ['VLAN', w.vlan], ['MTU', w.mtu], ['ISP BRAS', w.bras], ['Connected', fmtDur(w.uptime_seconds)],
+            ['Fiber traffic', `↓ ${fmtGB(f.rx_bytes)}  ↑ ${fmtGB(f.tx_bytes)}`]
+        ]) : '<div class="ip-note">No WAN details.</div>';
+        document.getElementById('rt_dev').innerHTML = rtKv([
+            ['Model', d.model], ['Firmware', d.firmware], ['Hardware', d.hardware], ['Uptime', fmtDur(d.uptime_seconds)],
+            ['CPU / Memory', (d.cpu_pct != null ? d.cpu_pct + '%' : '—') + ' / ' + (d.mem_pct != null ? d.mem_pct + '%' : '—')],
+            ['MAC', d.mac], ['Optics', [f.module_vendor, f.wavelength_tx_nm && `${f.wavelength_tx_nm}/${f.wavelength_rx_nm} nm`].filter(Boolean).join(' · ')],
+            ['Updated', j.updated]
+        ]);
+    }).catch(() => {}).finally(() => { _rtBusy = false; });
+}
+function fmtBps(b) {
+    if (b == null) return '—';
+    if (b >= 1e6) return (b / 1e6).toFixed(b >= 1e8 ? 0 : 1) + ' Mb/s';
+    if (b >= 1e3) return (b / 1e3).toFixed(0) + ' Kb/s';
+    return b + ' b/s';
+}
+function rtBars(el, rows, labelOf) {
+    if (!rows.length) { el.innerHTML = '<div class="ip-note">Counting starts now; usage appears here within the hour.</div>'; return; }
+    const W = 600, H = 120, B = 14, n = rows.length, bw = (W - 4) / n;
+    const max = Math.max(1, ...rows.map(r => r.down + r.up));
+    const y = v => (H - B) * v / max;
+    let bars = '';
+    rows.forEach((r, i) => {
+        const x = 2 + i * bw, hd = y(r.down), hu = y(r.up), w = Math.max(1, bw - 2);
+        bars += `<rect x="${x}" y="${H - B - hd}" width="${w}" height="${hd}" fill="#16b67a" rx="1"><title>${rtEsc(labelOf(r))}: ↓ ${fmtGB(r.down)} ↑ ${fmtGB(r.up)}</title></rect>`;
+        bars += `<rect x="${x}" y="${H - B - hd - hu}" width="${w}" height="${hu}" fill="#22c3ee" rx="1"><title>${rtEsc(labelOf(r))}: ↑ ${fmtGB(r.up)}</title></rect>`;
+    });
+    const first = labelOf(rows[0]), last = labelOf(rows[n - 1]);
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Data usage">${bars}
+        <text x="2" y="${H - 2}" font-size="10" fill="currentColor" opacity=".6">${rtEsc(first)}</text>
+        <text x="${W - 2}" y="${H - 2}" font-size="10" text-anchor="end" fill="currentColor" opacity=".6">${rtEsc(last)}</text>
+        <text x="${W - 2}" y="10" font-size="10" text-anchor="end" fill="currentColor" opacity=".6">max ${fmtGB(max)}</text></svg>`;
+}
+let _rtUsage = null, _rtUsageMode = 'days';
+function rtUsageMode(m) {
+    _rtUsageMode = m;
+    document.getElementById('rt_u_days').classList.toggle('on', m === 'days');
+    document.getElementById('rt_u_hours').classList.toggle('on', m === 'hours');
+    rtRenderUsage();
+}
+function rtRenderUsage() {
+    const u = _rtUsage; if (!u) return;
+    const t = (k, v) => `<div>${k}<b>↓ ${fmtGB(v.down)}</b><b style="font-size:12px;color:var(--text-muted)">↑ ${fmtGB(v.up)}</b></div>`;
+    document.getElementById('rt_usage_tot').innerHTML = t('Today', u.today) + t('Yesterday', u.yesterday) + t('This month', u.month) + t('Last 30 days', u.last_30_days);
+    const el = document.getElementById('rt_usage_chart');
+    if (_rtUsageMode === 'days') rtBars(el, u.daily || [], r => r.day.slice(5));
+    else rtBars(el, u.hourly || [], r => r.hour.slice(5) + ':00');
+}
+function loadRouterUsage() {
+    fetch('/api/router-usage', {credentials: 'same-origin'}).then(r => r.json()).then(j => { if (j.ok) { _rtUsage = j; rtRenderUsage(); } }).catch(() => {});
+}
+let _rtLiveBusy = false, _rtVisible = false;
+function loadRouterLive() {
+    if (_rtLiveBusy || document.hidden || !_rtVisible) return;
+    _rtLiveBusy = true;
+    fetch('/api/router-live', {credentials: 'same-origin'}).then(r => r.json()).then(j => {
+        const note = document.getElementById('rt_live_note');
+        if (!j.ok) { note.textContent = '(' + (j.error || 'unavailable') + ')'; return; }
+        note.textContent = j.starting ? '(starting…)' : `(peak ↓ ${fmtBps(j.peak_down_bps)})`;
+        document.getElementById('rt_live_down').textContent = fmtBps(j.down_bps);
+        document.getElementById('rt_live_up').textContent = fmtBps(j.up_bps);
+        const pts = j.points || [], el = document.getElementById('rt_live_chart');
+        if (pts.length < 2) { el.innerHTML = ''; return; }
+        const W = 600, H = 120, max = Math.max(1e5, ...pts.map(p => Math.max(p.down_bps, p.up_bps)));
+        const x = i => W * i / (pts.length - 1), y = v => H - 4 - (H - 8) * v / max;
+        const path = k => pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p[k]).toFixed(1)}`).join('');
+        el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Live router speed">
+            <path d="${path('down_bps')}" fill="none" stroke="#16b67a" stroke-width="2" vector-effect="non-scaling-stroke"/>
+            <path d="${path('up_bps')}" fill="none" stroke="#22c3ee" stroke-width="2" vector-effect="non-scaling-stroke"/>
+            <text x="${W - 2}" y="10" font-size="10" text-anchor="end" fill="currentColor" opacity=".6">${fmtBps(max)}</text></svg>`;
+    }).catch(() => {}).finally(() => { _rtLiveBusy = false; });
+}
+window.addEventListener('DOMContentLoaded', () => {
+    loadRouterStatus(false); loadRouterUsage();
+    setInterval(() => { if (!document.hidden) loadRouterStatus(false); }, 60000);
+    setInterval(() => { if (!document.hidden) loadRouterUsage(); }, 300000);
+    // Live speed keeps a router login open, so poll only while the card is on screen.
+    const sec = document.getElementById('router-section');
+    if (sec && 'IntersectionObserver' in window) {
+        new IntersectionObserver(es => { _rtVisible = es.some(e => e.isIntersecting); if (_rtVisible) loadRouterLive(); }).observe(sec);
+    } else { _rtVisible = true; }
+    setInterval(loadRouterLive, 2000);
+});
+
 function copyIp(btn) {
     const text = btn.getAttribute('data-ip') || '';
     const done = () => { const old = btn.textContent; btn.textContent = 'Copied'; btn.classList.add('done'); setTimeout(() => { btn.textContent = old; btn.classList.remove('done'); }, 1400); };
@@ -3043,6 +3602,57 @@ function copyIp(btn) {
                     <div class="ip-note">No global IPv6 address.</div>
                     {% endfor %}
                     {% if ips.public_ipv6 %}<div class="ip-note">Outgoing IPv6: {{ ips.public_ipv6 }}</div>{% endif %}
+                </div>
+            </div>
+        </section>
+
+        <!-- Router / ONU -->
+        <section class="section" id="router-section">
+            <div class="section-header">
+                <div class="section-icon cyan">
+                    <svg viewBox="0 0 24 24" fill="#0a7ea4">
+                        <path d="M20 13H4a2 2 0 00-2 2v3a2 2 0 002 2h16a2 2 0 002-2v-3a2 2 0 00-2-2zM6 18a1.5 1.5 0 110-3 1.5 1.5 0 010 3zm4 0a1.5 1.5 0 110-3 1.5 1.5 0 010 3zM7.8 9.8l1.4 1.4a4 4 0 015.6 0l1.4-1.4a6 6 0 00-8.4 0zM5 7l1.4 1.4a8 8 0 0111.2 0L19 7A10 10 0 005 7z"/>
+                    </svg>
+                </div>
+                <h2 class="section-title">Router &amp; Fiber (الراوتر والفايبر) <span id="rt_model" style="font-size:12px;color:var(--text-muted);font-weight:600;"></span></h2>
+                <button type="button" class="ip-copy" style="margin-inline-start:auto" onclick="loadRouterStatus(true)">Refresh</button>
+            </div>
+            <div id="rt_error" class="ip-note" style="display:none"></div>
+            <div class="rt-tiles">
+                <div class="rt-tile" id="rt_rx_tile"><div class="rt-k">Fiber Rx</div><div class="rt-v" id="rt_rx">…</div><div class="rt-s" id="rt_rx_s"></div></div>
+                <div class="rt-tile" id="rt_tx_tile"><div class="rt-k">Fiber Tx</div><div class="rt-v" id="rt_tx">…</div><div class="rt-s" id="rt_tx_s"></div></div>
+                <div class="rt-tile"><div class="rt-k">ONU temp</div><div class="rt-v" id="rt_temp">…</div><div class="rt-s" id="rt_volt"></div></div>
+                <div class="rt-tile" id="rt_link_tile"><div class="rt-k">Fiber link</div><div class="rt-v" id="rt_link">…</div><div class="rt-s" id="rt_link_s"></div></div>
+            </div>
+            <div class="ip-grid" style="margin-top:14px">
+                <div class="ip-col">
+                    <div class="ip-head">Live speed, whole router <span id="rt_live_note" style="font-weight:500"></span></div>
+                    <div class="rt-live">
+                        <div><div class="rt-k">Download</div><div class="rt-v" id="rt_live_down" style="color:#0e8a5c">…</div></div>
+                        <div><div class="rt-k">Upload</div><div class="rt-v" id="rt_live_up" style="color:#0a7ea4">…</div></div>
+                    </div>
+                    <div id="rt_live_chart" class="rt-chart"></div>
+                </div>
+                <div class="ip-col">
+                    <div class="ip-head">Data usage, whole router
+                        <span class="rt-seg"><button type="button" id="rt_u_days" class="on" onclick="rtUsageMode('days')">30 days</button><button type="button" id="rt_u_hours" onclick="rtUsageMode('hours')">48 h</button></span>
+                    </div>
+                    <div class="rt-usage-tot" id="rt_usage_tot"></div>
+                    <div id="rt_usage_chart" class="rt-chart"></div>
+                </div>
+            </div>
+            <div class="ip-col" style="margin-top:14px">
+                <div class="ip-head">Rx signal, last 24 h <span id="rt_hist_note" style="font-weight:500"></span></div>
+                <div id="rt_chart" class="rt-chart"></div>
+            </div>
+            <div class="ip-grid" style="margin-top:14px">
+                <div class="ip-col">
+                    <div class="ip-head">Internet (WAN)</div>
+                    <div id="rt_wan"></div>
+                </div>
+                <div class="ip-col">
+                    <div class="ip-head">Router</div>
+                    <div id="rt_dev"></div>
                 </div>
             </div>
         </section>
@@ -5526,6 +6136,47 @@ def api_router_unblock():
         return jsonify({"ok": False, "error": str(exc)}), 400
     return jsonify(router_devices(fresh=True))
 
+@app.route("/api/v1/router/status")
+def api_router_status():
+    data = router_status(fresh=request.args.get("fresh") == "1")
+    try:
+        hours = int(request.args.get("hours", "24"))
+    except ValueError:
+        hours = 24
+    data["history"] = router_history(hours)
+    return jsonify(data)
+
+@app.route("/api/v1/router/live")
+def api_router_live():
+    return jsonify(router_live())
+
+@app.route("/api/v1/router/usage")
+def api_router_usage():
+    try:
+        return jsonify(router_usage(int(request.args.get("days", "30"))))
+    except ValueError:
+        return jsonify(router_usage())
+
+@app.route("/api/router-live")
+def router_live_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    return jsonify(router_live())
+
+@app.route("/api/router-usage")
+def router_usage_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    return jsonify(router_usage(30))
+
+@app.route("/api/router-status")
+def router_status_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    data = router_status(fresh=request.args.get("fresh") == "1")
+    data["history"] = router_history(24)
+    return jsonify(data)
+
 @app.route("/api/v1/ips")
 def api_ips():
     _CACHE.pop("server_ips", None)
@@ -5658,4 +6309,6 @@ def api_logout():
 if __name__ == "__main__":
     threading.Thread(target=traffic_sampler, name="traffic-sampler", daemon=True).start()
     threading.Thread(target=cpu_sampler, name="cpu-sampler", daemon=True).start()
+    threading.Thread(target=router_sampler, name="router-sampler", daemon=True).start()
+    threading.Thread(target=router_live_loop, name="router-live", daemon=True).start()
     app.run(host="0.0.0.0", port=8088, threaded=True)
