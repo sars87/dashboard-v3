@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v12.9"
+VERSION = "v13.0"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -1105,7 +1105,10 @@ def watch_tick(n=0):
         "internet", "Internet is back" if v else "Internet is down",
         "" if v else "The server cannot reach the internet.", level="info" if v else "critical"))
     for unit, (label, level) in WATCH_SERVICES.items():
-        _watch_change(f"svc:{unit}", svc(unit), lambda p, v, label=label, level=level, unit=unit: (
+        state = svc(unit)
+        if state == "unknown":    # systemctl gave no answer (slow or busy), not a real stop
+            continue
+        _watch_change(f"svc:{unit}", state, lambda p, v, label=label, level=level, unit=unit: (
             log_event("service", f"{label} stopped", f"{unit}: {v}", level=level, unit=unit) if p == "active"
             else log_event("service", f"{label} is running", unit, unit=unit) if v == "active" else None))
     d = disk()
