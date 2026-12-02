@@ -1,6 +1,6 @@
 
 from flask import Flask, request, redirect, session, render_template_string, jsonify
-import os, subprocess, socket, re, json, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar
+import os, subprocess, socket, re, json, secrets, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, quote
 from datetime import datetime, timedelta
@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v12.8"
+VERSION = "v12.9"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -403,7 +403,11 @@ def _router_devices():
         except ValueError:
             return (999,)
     devices.sort(key=lambda d: (not d["blocked"], not d["online"], ipkey(d)))
-    return {"ok": True, "router": _ROUTER_STATE["model"] or "Router", "devices": devices,
+    _apply_device_meta(devices)
+    _apply_dns_activity(devices)
+    _note_new_devices(devices)
+    meta = device_meta()
+    return {"ok": True, "groups": sorted({m.get("group") for m in meta.values() if m.get("group")}), "router": _ROUTER_STATE["model"] or "Router", "devices": devices,
             "online": sum(1 for d in devices if d["online"]), "blocked": len(blocked),
             "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
 
@@ -586,10 +590,13 @@ def _check_router_alert(f):
     if level == prev:
         return
     if level == "weak":
+        log_event("fiber", f"Fiber signal weak: Rx {f['rx_dbm']} dBm", f"Normal range {f['rx_range'][0]} to {f['rx_range'][1]} dBm", level="warn")
         _router_notify(f"Fiber signal weak: Rx {f['rx_dbm']} dBm (normal {f['rx_range'][0]} to {f['rx_range'][1]})")
     elif level == "down":
+        log_event("fiber", "Fiber link down", f"ONU state {f.get('ont_state') or 'unknown'}", level="critical")
         _router_notify(f"Fiber link DOWN (ONU state {f.get('ont_state') or 'unknown'})")
     elif prev in ("weak", "down"):
+        log_event("fiber", f"Fiber back to normal: Rx {f['rx_dbm']} dBm")
         _router_notify(f"Fiber signal back to normal: Rx {f['rx_dbm']} dBm")
 
 def router_status(fresh=False):
@@ -744,6 +751,411 @@ def router_usage(days=30):
             "yesterday": total([k for k in per_day if k == yesterday]),
             "month": total([k for k in per_day if k.startswith(month)]),
             "last_30_days": total([k for k in per_day if k >= last30])}
+
+# --- Event log: one timeline of what happened (fiber, internet, devices,
+#     schedules, services). The app polls it for phone notifications. ---
+EVENTS_FILE = "/home/saif/.dashboard_events.json"
+EVENTS_KEEP = 1500
+EVENTS_DAYS = 30
+_EVENTS_LOCK = threading.Lock()
+
+def _load_json(path, default):
+    try:
+        with open(path) as fh:
+            value = json.load(fh)
+        return value if isinstance(value, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+def _save_json(path, value):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(value, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+def log_event(kind, title, detail="", level="info", **extra):
+    """level: info, warn or critical. Returns the stored event."""
+    now = time.time()
+    with _EVENTS_LOCK:
+        rows = _load_json(EVENTS_FILE, [])
+        next_id = (rows[-1].get("id", 0) + 1) if rows else 1
+        event = {"id": next_id, "t": int(now), "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                 "kind": kind, "level": level, "title": title, "detail": detail}
+        event.update({k: v for k, v in extra.items() if v is not None})
+        rows.append(event)
+        cutoff = now - EVENTS_DAYS * 86400
+        rows = [r for r in rows if r.get("t", 0) >= cutoff][-EVENTS_KEEP:]
+        _save_json(EVENTS_FILE, rows)
+    return event
+
+def list_events(since=0, limit=100, kinds=None):
+    rows = _load_json(EVENTS_FILE, [])
+    last_id = rows[-1].get("id", 0) if rows else 0
+    if since:
+        rows = [r for r in rows if r.get("id", 0) > since]
+    if kinds:
+        rows = [r for r in rows if r.get("kind") in kinds]
+    limit = max(1, min(int(limit), 500))
+    return {"ok": True, "last_id": last_id, "events": list(reversed(rows[-limit:]))}
+
+# --- Device names and groups chosen in the app (the router's own names are
+#     often empty or cryptic). ---
+DEVICE_META_FILE = "/home/saif/.dashboard_device_meta.json"
+KNOWN_DEVICES_FILE = "/home/saif/.dashboard_known_devices.json"
+_DEVICE_META_LOCK = threading.Lock()
+DEVICE_GROUP_MAX = 32
+
+def _norm_mac(mac):
+    mac = str(mac or "").strip().lower().replace("-", ":")
+    return mac if MAC_RE.match(mac) else ""
+
+def device_meta():
+    return _load_json(DEVICE_META_FILE, {})
+
+def set_device_meta(mac, name=None, group=None):
+    mac = _norm_mac(mac)
+    if not mac:
+        raise ValueError("Invalid MAC address.")
+    with _DEVICE_META_LOCK:
+        meta = device_meta()
+        entry = dict(meta.get(mac, {}))
+        if name is not None:
+            entry["name"] = str(name).strip()[:48]
+        if group is not None:
+            entry["group"] = str(group).strip()[:DEVICE_GROUP_MAX]
+        entry = {k: v for k, v in entry.items() if v}
+        if entry:
+            meta[mac] = entry
+        else:
+            meta.pop(mac, None)
+        _save_json(DEVICE_META_FILE, meta)
+    _CACHE.pop("router_devices", None)
+    return entry
+
+def _apply_device_meta(devices):
+    meta = device_meta()
+    for d in devices:
+        m = meta.get(d["mac"], {})
+        d["router_name"] = d.get("name", "")
+        d["custom_name"] = m.get("name", "")
+        d["group"] = m.get("group", "")
+        if d["custom_name"]:
+            d["name"] = d["custom_name"]
+
+def _note_new_devices(devices):
+    """Log an event the first time a MAC shows up. The first run only learns."""
+    known = _load_json(KNOWN_DEVICES_FILE, {})
+    first_run = not known
+    now = int(time.time())
+    changed = False
+    for d in devices:
+        if d["mac"] in known:
+            continue
+        known[d["mac"]] = now
+        changed = True
+        if not first_run:
+            label = d.get("name") or d.get("vendor") or "Unknown device"
+            log_event("device_new", f"New device joined: {label}",
+                      f"{d['mac']} · {d.get('ipv4') or 'no IPv4'}{' · ' + d['band'] if d.get('band') else ''}",
+                      level="warn", mac=d["mac"])
+    if changed:
+        _save_json(KNOWN_DEVICES_FILE, known)
+
+# --- DNS activity per device from Pi-hole (the router has no per-device
+#     traffic counters, so query counts are the best per-device signal). ---
+def _pihole_client_activity():
+    """IPv4 -> {'queries': n, 'blocked': n} over Pi-hole's 24 h window."""
+    out = {}
+    for blocked in (False, True):
+        j = _ph_get(f"/stats/top_clients?count=200{'&blocked=true' if blocked else ''}") or {}
+        for c in j.get("clients", []) if isinstance(j, dict) else []:
+            ip = str(c.get("ip") or "")
+            if ip:
+                out.setdefault(ip, {"queries": 0, "blocked": 0})["blocked" if blocked else "queries"] = int(c.get("count") or 0)
+    if out:
+        return out
+    try:
+        sql = ("SELECT client, count(*), sum(status IN (1,4,5,6,7,8,9,10,11,15,16)) FROM queries "
+               "WHERE timestamp >= strftime('%s','now','-1 day') GROUP BY client;")
+        for line in _pihole_sql(sql).splitlines():
+            p = line.split("|")
+            if len(p) == 3:
+                out[p[0]] = {"queries": int(p[1] or 0), "blocked": int(p[2] or 0)}
+    except Exception:
+        pass
+    return out
+
+def _apply_dns_activity(devices):
+    try:
+        activity = cached("pihole_client_activity", 120, _pihole_client_activity)
+    except Exception:
+        activity = {}
+    for d in devices:
+        d["dns"] = activity.get(d.get("ipv4") or "")
+
+# --- Block schedules (bedtime etc.): block devices or a whole group during a
+#     time window on chosen weekdays, then unblock them again. ---
+SCHEDULES_FILE = "/home/saif/.dashboard_schedules.json"
+SCHEDULE_STATE_FILE = "/home/saif/.dashboard_schedule_state.json"
+SCHEDULE_TICK = 60
+_SCHEDULE_LOCK = threading.Lock()
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+def load_schedules():
+    return _load_json(SCHEDULES_FILE, [])
+
+def _clean_schedule(data, existing=None):
+    s = dict(existing or {})
+    name = str(data.get("name", s.get("name", ""))).strip()[:40]
+    start = str(data.get("start", s.get("start", ""))).strip()
+    end = str(data.get("end", s.get("end", ""))).strip()
+    days = data.get("days", s.get("days", list(range(7))))
+    macs = data.get("macs", s.get("macs", []))
+    group = str(data.get("group", s.get("group", ""))).strip()[:DEVICE_GROUP_MAX]
+    if not name:
+        raise ValueError("Give the schedule a name.")
+    if not (_TIME_RE.match(start) and _TIME_RE.match(end)) or start == end:
+        raise ValueError("Start and end must be different HH:MM times.")
+    if not isinstance(days, list) or not days or any(not isinstance(x, int) or x < 0 or x > 6 for x in days):
+        raise ValueError("Pick at least one day (0 = Monday … 6 = Sunday).")
+    if not isinstance(macs, list):
+        raise ValueError("macs must be a list.")
+    macs = sorted({m for m in (_norm_mac(x) for x in macs) if m})
+    if not macs and not group:
+        raise ValueError("Pick at least one device or a group.")
+    server = _server_macs()
+    if any(m in server for m in macs):
+        raise ValueError("The server itself cannot be scheduled for blocking.")
+    s.update({"name": name, "start": start, "end": end, "days": sorted(set(days)), "macs": macs,
+              "group": group, "enabled": bool(data.get("enabled", s.get("enabled", True)))})
+    return s
+
+def save_schedule(data, sid=None):
+    with _SCHEDULE_LOCK:
+        rows = load_schedules()
+        if sid:
+            for i, row in enumerate(rows):
+                if row.get("id") == sid:
+                    rows[i] = _clean_schedule(data, row)
+                    saved = rows[i]
+                    break
+            else:
+                raise KeyError(sid)
+        else:
+            saved = _clean_schedule(data)
+            saved["id"] = secrets.token_hex(4)
+            rows.append(saved)
+        _save_json(SCHEDULES_FILE, rows)
+    threading.Thread(target=schedule_tick, name="schedule-apply", daemon=True).start()
+    return saved
+
+def delete_schedule(sid):
+    with _SCHEDULE_LOCK:
+        rows = load_schedules()
+        kept = [r for r in rows if r.get("id") != sid]
+        if len(kept) == len(rows):
+            raise KeyError(sid)
+        _save_json(SCHEDULES_FILE, kept)
+    threading.Thread(target=schedule_tick, name="schedule-apply", daemon=True).start()
+
+def schedule_active(s, now=None):
+    """True while now falls in the window. A window that crosses midnight
+    belongs to the day it starts on."""
+    if not s.get("enabled", True):
+        return False
+    now = now or datetime.now()
+    hm = now.strftime("%H:%M")
+    start, end = s["start"], s["end"]
+    if start < end:
+        return now.weekday() in s["days"] and start <= hm < end
+    if hm >= start:
+        return now.weekday() in s["days"]
+    if hm < end:
+        return (now.weekday() - 1) % 7 in s["days"]
+    return False
+
+def _schedule_targets(s, meta):
+    macs = set(s.get("macs", []))
+    if s.get("group"):
+        macs |= {mac for mac, m in meta.items() if m.get("group") == s["group"]}
+    return macs - _server_macs()
+
+def schedule_tick(now=None):
+    """Block what an active schedule covers and unblock what this scheduler
+    blocked once no schedule covers it. A device the user blocked by hand is
+    never unblocked here."""
+    if not (ROUTER_URL and ROUTER_USER and ROUTER_PASSWORD):
+        return
+    with _SCHEDULE_LOCK:
+        meta = device_meta()
+        wanted = {}
+        for s in load_schedules():
+            if schedule_active(s, now):
+                for mac in _schedule_targets(s, meta):
+                    wanted.setdefault(mac, s["name"])
+        state = _load_json(SCHEDULE_STATE_FILE, {})   # mac -> schedule name it blocked for
+        to_block = [m for m in wanted if m not in state]
+        to_unblock = [m for m in state if m not in wanted]
+        if not to_block and not to_unblock:
+            return
+        try:
+            blocked_now = router_call(lambda r: r.blocked_macs())
+        except (RouterError, OSError) as exc:
+            print(f"schedule: router unavailable: {exc}", flush=True)
+            return
+        for mac in to_block:
+            label = meta.get(mac, {}).get("name") or mac
+            if mac in blocked_now:
+                continue   # already blocked by hand: leave it to the user
+            try:
+                router_set_blocked(mac, True, label)
+                state[mac] = wanted[mac]
+                log_event("schedule", f"{label} blocked by schedule", wanted[mac], mac=mac)
+            except (RouterError, OSError) as exc:
+                log_event("schedule", f"Schedule could not block {label}", str(exc), level="warn", mac=mac)
+        for mac in to_unblock:
+            label = meta.get(mac, {}).get("name") or mac
+            try:
+                if mac in blocked_now:
+                    router_set_blocked(mac, False)
+                log_event("schedule", f"{label} unblocked, schedule ended", state.get(mac, ""), mac=mac)
+                state.pop(mac, None)
+            except (RouterError, OSError) as exc:
+                log_event("schedule", f"Schedule could not unblock {label}", str(exc), level="warn", mac=mac)
+        _save_json(SCHEDULE_STATE_FILE, state)
+
+def schedule_forget(mac):
+    """A manual unblock ends the scheduler's claim on that device."""
+    with _SCHEDULE_LOCK:
+        state = _load_json(SCHEDULE_STATE_FILE, {})
+        if state.pop(mac, None) is not None:
+            _save_json(SCHEDULE_STATE_FILE, state)
+
+def schedules_payload():
+    meta = device_meta()
+    state = _load_json(SCHEDULE_STATE_FILE, {})
+    rows = []
+    for s in load_schedules():
+        row = dict(s)
+        row["active"] = schedule_active(s)
+        row["targets"] = sorted(_schedule_targets(s, meta))
+        rows.append(row)
+    groups = sorted({m.get("group") for m in meta.values() if m.get("group")})
+    return {"ok": True, "schedules": rows, "groups": groups, "blocked_by_schedule": state}
+
+def schedule_loop():
+    time.sleep(20)
+    while True:
+        try:
+            schedule_tick()
+        except Exception as exc:   # never let the loop die
+            print(f"schedule loop: {exc}", flush=True)
+        time.sleep(SCHEDULE_TICK)
+
+# --- Wake-on-LAN ---
+def wake_on_lan(mac):
+    mac = _norm_mac(mac)
+    if not mac:
+        raise ValueError("Invalid MAC address.")
+    packet = b"\xff" * 6 + bytes.fromhex(mac.replace(":", "")) * 16
+    targets = {"255.255.255.255"}
+    for a in server_ips().get("ipv4", []):
+        if a.get("kind") == "LAN" and a.get("prefix"):
+            try:
+                targets.add(str(ipaddress.ip_network(f"{a['address']}/{a['prefix']}", strict=False).broadcast_address))
+            except ValueError:
+                pass
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for host in targets:
+            for port in (9, 7):
+                try:
+                    sock.sendto(packet, (host, port))
+                except OSError:
+                    pass
+    return sorted(targets)
+
+# --- Watcher: turns state changes into events (internet, services, disk,
+#     temperature) and checks for new devices every few minutes. ---
+WATCH_SECONDS = 60
+WATCH_DEVICES_EVERY = 5      # minutes
+WATCH_SERVICES = {           # unit -> (label, level when it stops)
+    "pihole-FTL": ("Pi-hole DNS", "critical"),
+    "tailscaled": ("Tailscale", "critical"),
+    "jellyfin": ("Jellyfin", "info"),
+    "filebrowser": ("File Browser", "info"),
+    "openvpn-client@proton": ("Proton VPN", "info"),
+    "docker": ("Docker", "warn"),
+}
+DISK_WARN_PCT = 90
+TEMP_WARN_C = 80
+_WATCH = {}
+
+def _watch_change(key, value, on_change):
+    prev = _WATCH.get(key)
+    _WATCH[key] = value
+    if prev is not None and prev != value:
+        on_change(prev, value)
+
+def watch_tick(n=0):
+    _watch_change("internet", internet(), lambda p, v: log_event(
+        "internet", "Internet is back" if v else "Internet is down",
+        "" if v else "The server cannot reach the internet.", level="info" if v else "critical"))
+    for unit, (label, level) in WATCH_SERVICES.items():
+        _watch_change(f"svc:{unit}", svc(unit), lambda p, v, label=label, level=level, unit=unit: (
+            log_event("service", f"{label} stopped", f"{unit}: {v}", level=level, unit=unit) if p == "active"
+            else log_event("service", f"{label} is running", unit, unit=unit) if v == "active" else None))
+    d = disk()
+    _watch_change("disk_high", d >= DISK_WARN_PCT, lambda p, v: log_event(
+        "disk", f"Disk {d}% full" if v else f"Disk back to {d}%", "Free some space on the server." if v else "",
+        level="warn" if v else "info"))
+    t = temp()
+    _watch_change("temp_high", t >= TEMP_WARN_C, lambda p, v: log_event(
+        "temperature", f"Server hot: {t}°C" if v else f"Server temperature normal: {t}°C", level="warn" if v else "info"))
+    if ROUTER_URL and ROUTER_USER and ROUTER_PASSWORD and n % WATCH_DEVICES_EVERY == 0:
+        router_devices(fresh=True)
+
+def event_watcher():
+    time.sleep(15)
+    try:
+        boot = float(open("/proc/uptime").read().split()[0])
+    except (OSError, ValueError):
+        boot = 9999
+    log_event("server", "Server started" if boot < 600 else f"Dashboard {VERSION} started",
+              f"Up {int(boot // 60)} min" if boot < 600 else "")
+    n = 0
+    while True:
+        try:
+            watch_tick(n)
+        except Exception as exc:
+            print(f"event watcher: {exc}", flush=True)
+        n += 1
+        time.sleep(WATCH_SECONDS)
+
+# --- Small status digest for the phone's home-screen widget and background
+#     checks: cheap, cached values only. ---
+def widget_payload():
+    f = {}
+    try:
+        st = cached("router_status", 600, _router_status) if (ROUTER_URL and ROUTER_USER and ROUTER_PASSWORD) else {}
+        f = st.get("fiber", {}) if isinstance(st, dict) else {}
+    except (RouterError, OSError, ValueError):
+        f = {}
+    usage = router_usage(1)
+    devices = _CACHE.get("router_devices")
+    online = None
+    if isinstance(devices, tuple) and len(devices) == 2 and isinstance(devices[1], dict):
+        online = devices[1].get("online")
+    rows = _load_json(EVENTS_FILE, [])
+    return {"ok": True, "version": VERSION, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "internet": internet(), "cpu": cpu(), "ram": ram(), "disk": disk(), "temp": temp(),
+            "pihole": svc("pihole-FTL") == "active",
+            "rx_dbm": f.get("rx_dbm"), "rx_level": f.get("rx_level"), "fiber_online": f.get("online"),
+            "today_down": usage["today"]["down"], "today_up": usage["today"]["up"],
+            "devices_online": online, "last_event_id": rows[-1].get("id", 0) if rows else 0}
 
 # --- Server IP addresses (IPv4 and IPv6) ---
 # Interface name prefix -> what the address is for. Docker bridges are left out.
@@ -3347,6 +3759,13 @@ HTML = '''
         .rt-seg { float:right; display:inline-flex; border:1px solid var(--border, rgba(0,0,0,0.12)); border-radius:8px; overflow:hidden; }
         .rt-seg button { font-size:11px; font-weight:700; border:0; background:transparent; color:var(--text-muted); padding:3px 9px; cursor:pointer; }
         .rt-seg button.on { background:rgba(124,92,255,0.14); color:var(--primary); }
+        .ev-list { max-height:340px; overflow-y:auto; }
+        .ev-row { display:flex; gap:10px; align-items:flex-start; padding:8px 0; border-top:1px dashed var(--border, rgba(0,0,0,0.08)); font-size:13px; }
+        .ev-row:first-child { border-top:none; }
+        .ev-dot { width:9px; height:9px; border-radius:50%; margin-top:5px; flex:none; background:#16b67a; }
+        .ev-dot.warn { background:#f5a524; } .ev-dot.critical { background:#ef4565; }
+        .ev-t { font-weight:700; color:var(--text); } .ev-d { color:var(--text-muted); font-size:12px; }
+        .ev-time { margin-inline-start:auto; color:var(--text-muted); font-size:11.5px; white-space:nowrap; font-family:"Geist Mono", ui-monospace, monospace; }
         .rt-kv { display:flex; gap:10px; padding:6px 0; border-top:1px dashed var(--border, rgba(0,0,0,0.08)); font-size:13px; }
         .rt-kv:first-child { border-top:none; }
         .rt-kv b { color:var(--text-muted); font-weight:600; min-width:96px; }
@@ -3481,6 +3900,19 @@ function loadRouterLive() {
             <text x="${W - 2}" y="10" font-size="10" text-anchor="end" fill="currentColor" opacity=".6">${fmtBps(max)}</text></svg>`;
     }).catch(() => {}).finally(() => { _rtLiveBusy = false; });
 }
+function loadEvents() {
+    const box = document.getElementById('ev_list');
+    if (!box) return;
+    fetch('/api/events').then(r => r.json()).then(j => {
+        const ev = (j && j.events) || [];
+        box.innerHTML = ev.length ? ev.map(e => `<div class="ev-row"><span class="ev-dot ${rtEsc(e.level)}"></span><div><div class="ev-t">${rtEsc(e.title)}</div>${e.detail ? `<div class="ev-d">${rtEsc(e.detail)}</div>` : ''}</div><span class="ev-time">${rtEsc(String(e.time || '').slice(5, 16))}</span></div>`).join('')
+            : '<div class="ip-note">No events yet. Fiber, internet, service, disk and new-device changes appear here.</div>';
+    }).catch(() => {});
+}
+window.addEventListener('DOMContentLoaded', () => {
+    loadEvents();
+    setInterval(() => { if (!document.hidden) loadEvents(); }, 60000);
+});
 window.addEventListener('DOMContentLoaded', () => {
     loadRouterStatus(false); loadRouterUsage();
     setInterval(() => { if (!document.hidden) loadRouterStatus(false); }, 60000);
@@ -3655,6 +4087,18 @@ function copyIp(btn) {
                     <div id="rt_dev"></div>
                 </div>
             </div>
+        </section>
+
+        <!-- Event log -->
+        <section class="section" id="events-section">
+            <div class="section-header">
+                <div class="section-icon purple">
+                    <svg viewBox="0 0 24 24" fill="#7c5cff"><path d="M13 3a9 9 0 00-9 9H1l3.9 3.9.1.1L9 12H6a7 7 0 117 7 6.9 6.9 0 01-4.9-2.1l-1.4 1.4A9 9 0 1013 3zm-1 5v5l4.3 2.5.7-1.2-3.5-2.1V8z"/></svg>
+                </div>
+                <h2 class="section-title">Event Log (سجل الأحداث)</h2>
+                <button type="button" class="ip-copy" style="margin-inline-start:auto" onclick="loadEvents()">Refresh</button>
+            </div>
+            <div id="ev_list" class="ev-list"><div class="ip-note">Loading…</div></div>
         </section>
 
         <!-- Live Bandwidth -->
@@ -6126,6 +6570,7 @@ def api_router_block():
         router_set_blocked(data.get("mac"), True, str(data.get("name", "")))
     except RouterError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    log_event("device_block", f"{data.get('name') or data.get('mac')} blocked", "Blocked from the app", mac=_norm_mac(data.get("mac")))
     return jsonify(router_devices(fresh=True))
 
 @app.route("/api/v1/router/unblock", methods=["POST"])
@@ -6134,6 +6579,9 @@ def api_router_unblock():
         router_set_blocked(_api_json().get("mac"), False)
     except RouterError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    mac = _norm_mac(_api_json().get("mac"))
+    schedule_forget(mac)
+    log_event("device_block", f"{_api_json().get('name') or (device_meta().get(mac, {}).get('name')) or mac} unblocked", "Unblocked from the app", mac=mac)
     return jsonify(router_devices(fresh=True))
 
 @app.route("/api/v1/router/status")
@@ -6301,6 +6749,78 @@ def api_deploy():
     result = _web_deploy(str(_api_json().get("repo_url", "")))
     return _api_result(result.get("deploy") == "ok", **result)
 
+@app.route("/api/v1/events")
+def api_events():
+    try:
+        since = int(request.args.get("since", "0") or 0)
+        limit = int(request.args.get("limit", "100") or 100)
+    except ValueError:
+        since, limit = 0, 100
+    kinds = [k for k in request.args.get("kinds", "").split(",") if k]
+    return jsonify(list_events(since, limit, kinds or None))
+
+@app.route("/api/events")
+def events_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    return jsonify(list_events(0, 60))
+
+@app.route("/api/v1/widget")
+def api_widget():
+    return jsonify(widget_payload())
+
+@app.route("/api/v1/router/device-meta", methods=["POST"])
+def api_device_meta():
+    data = _api_json()
+    try:
+        entry = set_device_meta(data.get("mac"), data.get("name"), data.get("group"))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "meta": entry})
+
+@app.route("/api/v1/router/wol", methods=["POST"])
+def api_wol():
+    data = _api_json()
+    try:
+        targets = wake_on_lan(data.get("mac"))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"Could not send the packet: {exc}"}), 500
+    log_event("wol", f"Wake-on-LAN sent to {data.get('name') or _norm_mac(data.get('mac'))}", ", ".join(targets), mac=_norm_mac(data.get("mac")))
+    return jsonify({"ok": True, "sent_to": targets})
+
+@app.route("/api/v1/schedules", methods=["GET"])
+def api_schedules():
+    return jsonify(schedules_payload())
+
+@app.route("/api/v1/schedules", methods=["POST"])
+def api_schedule_add():
+    try:
+        saved = save_schedule(_api_json())
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    log_event("schedule", f"Schedule \"{saved['name']}\" created", f"{saved['start']}–{saved['end']}")
+    return jsonify({"ok": True, "schedule": saved, **schedules_payload()})
+
+@app.route("/api/v1/schedules/<sid>", methods=["POST"])
+def api_schedule_edit(sid):
+    try:
+        saved = save_schedule(_api_json(), sid)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except KeyError:
+        return jsonify({"ok": False, "error": "No such schedule."}), 404
+    return jsonify({"ok": True, "schedule": saved, **schedules_payload()})
+
+@app.route("/api/v1/schedules/<sid>", methods=["DELETE"])
+def api_schedule_delete(sid):
+    try:
+        delete_schedule(sid)
+    except KeyError:
+        return jsonify({"ok": False, "error": "No such schedule."}), 404
+    return jsonify(schedules_payload())
+
 @app.route("/api/v1/logout", methods=["POST"])
 def api_logout():
     session.clear()
@@ -6311,4 +6831,6 @@ if __name__ == "__main__":
     threading.Thread(target=cpu_sampler, name="cpu-sampler", daemon=True).start()
     threading.Thread(target=router_sampler, name="router-sampler", daemon=True).start()
     threading.Thread(target=router_live_loop, name="router-live", daemon=True).start()
+    threading.Thread(target=schedule_loop, name="schedules", daemon=True).start()
+    threading.Thread(target=event_watcher, name="event-watcher", daemon=True).start()
     app.run(host="0.0.0.0", port=8088, threaded=True)
