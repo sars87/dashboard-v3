@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v13.3"
+VERSION = "v13.4"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -444,18 +444,48 @@ def router_reboot():
     log_event("router", "Router restarting", "Back in about 2-3 minutes", level="warn", auto=False)
     return True
 
-def _reboot_server_later(delay):
-    def run():
-        time.sleep(delay)
+REBOOT_ANSWER_DELAY = 1.5   # lets the HTTP answer reach the phone before Wi-Fi drops
+
+def _router_went_down(wait=60):
+    """True once the router stops answering on its web port (it is restarting)."""
+    host = urllib.parse.urlparse(ROUTER_URL).hostname
+    port = urllib.parse.urlparse(ROUTER_URL).port or 80
+    end = time.time() + wait
+    while time.time() < end:
+        try:
+            socket.create_connection((host, port), timeout=2).close()
+        except OSError:
+            return True
+        time.sleep(2)
+    return False
+
+def _reboot_worker(both):
+    time.sleep(REBOOT_ANSWER_DELAY)
+    try:
+        router_reboot()
+    except (RouterError, OSError) as exc:
+        log_event("router", "Router reboot failed", f"{exc}. The server was not restarted." if both else str(exc),
+                  level="critical", auto=False)
+        return
+    if both:
+        log_event("server", "Server rebooting", f"{SERVER_REBOOT_DELAY} s after the router", level="warn", auto=False)
+        time.sleep(SERVER_REBOOT_DELAY)
         subprocess.run(["sudo", "reboot"], check=False, timeout=60)
-    threading.Thread(target=run, name="server-reboot", daemon=True).start()
+    elif not _router_went_down():
+        log_event("router", "Router did not restart", "It accepted the command but kept answering for 60 s.",
+                  level="warn", auto=False)
+
+def start_reboot(both):
+    """Checks the router login now (so a failure is reported to the caller),
+    then reboots in the background: the router, and for both=True the server
+    SERVER_REBOOT_DELAY seconds after the router command went out."""
+    log_event("router", "Reboot requested", "Router and server" if both else "Router only", auto=False)
+    router_call(lambda s: s.page_token(s.request("/" + ROUTER_REBOOT_PAGE)))
+    threading.Thread(target=_reboot_worker, args=(both,), name="reboot", daemon=True).start()
+    return True
 
 def reboot_router_and_server():
-    """Router first; only if that command went out, the server SERVER_REBOOT_DELAY s later."""
-    router_reboot()
-    log_event("server", "Server rebooting", f"{SERVER_REBOOT_DELAY} s after the router", level="warn", auto=False)
-    _reboot_server_later(SERVER_REBOOT_DELAY)
-    return True
+    return start_reboot(True)
 
 def router_set_blocked(mac, block, name=""):
     mac = (mac or "").strip().lower().replace("-", ":")
@@ -4075,7 +4105,7 @@ function rebootAction(name, question) {
     if (!confirm(question)) return;
     fetch('/action/' + name, {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
         .then(r => r.json()).then(j => alert(j.message || j.error || 'Done'))
-        .catch(() => alert('Sent. The connection dropped, which is expected while restarting.'));
+        .catch(() => alert('Could not reach the server, so nothing was restarted. Check the Event Log.'));
 }
 function loadNotifyRules(save) {
     const box = document.getElementById('ev_notify_list');
@@ -6661,11 +6691,10 @@ def action(name):
         return redirect("/dashboard")
     if name in ("router_reboot", "reboot_all"):
         try:
+            start_reboot(name == "reboot_all")
             if name == "router_reboot":
-                router_reboot()
                 msg = "Router is restarting. Internet is back in about 2-3 minutes."
             else:
-                reboot_router_and_server()
                 msg = f"Router is restarting; the server restarts in {SERVER_REBOOT_DELAY} seconds."
             ok, code = True, 200
         except (RouterError, OSError) as exc:
