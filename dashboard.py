@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v13.1"
+VERSION = "v13.2"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -1238,6 +1238,14 @@ def event_watcher():
 
 # --- Small status digest for the phone's home-screen widget and background
 #     checks: cheap, cached values only. ---
+_UNIT_INSTALLED = {}
+
+def _unit_installed(unit):
+    """False for services this server does not have (e.g. Docker not installed)."""
+    if unit not in _UNIT_INSTALLED:
+        _UNIT_INSTALLED[unit] = sh(f"systemctl show -p LoadState --value {unit}").strip() not in ("not-found", "")
+    return _UNIT_INSTALLED[unit]
+
 def widget_payload():
     f = {}
     try:
@@ -1251,7 +1259,18 @@ def widget_payload():
     if isinstance(devices, tuple) and len(devices) == 2 and isinstance(devices[1], dict):
         online = devices[1].get("online")
     rows = _load_json(EVENTS_FILE, [])
+    groups = {str(g.get("name")): g.get("enabled") == "1" for g in pihole_groups() if str(g.get("id")) != "0"}
+    last = rows[-1] if rows else {}
+    down = [label for unit, (label, level) in WATCH_SERVICES.items()
+            if level != "info" and _unit_installed(unit) and svc(unit) not in ("active", "unknown")]
     return {"ok": True, "version": VERSION, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "uptime": uptime(),
+            "youtube_blocked": groups.get("YouTube_Block"),
+            "blocklists_on": sorted(n for n, on in groups.items() if on and "youtube" not in n.lower()),
+            "pihole_blocking": {"Enabled": True, "Disabled": False}.get(pihole()),
+            "tailscale": svc("tailscaled") == "active",
+            "services_down": down,
+            "last_event": {k: last.get(k) for k in ("id", "time", "kind", "level", "title", "detail", "auto")} if last else None,
             "internet": internet(), "cpu": cpu(), "ram": ram(), "disk": disk(), "temp": temp(),
             "pihole": svc("pihole-FTL") == "active",
             "rx_dbm": f.get("rx_dbm"), "rx_level": f.get("rx_level"), "fiber_online": f.get("online"),
