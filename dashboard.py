@@ -1,6 +1,6 @@
 
 from flask import Flask, request, redirect, session, render_template_string, jsonify
-import os, subprocess, socket, re, json, secrets, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar
+import os, subprocess, socket, re, json, secrets, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar, http.client
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, quote
 from datetime import datetime, timedelta
@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v13.2"
+VERSION = "v13.3"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -418,6 +418,44 @@ def router_devices(fresh=False):
         return cached("router_devices", ROUTER_CACHE_SECONDS, _router_devices)
     except RouterError as exc:
         return {"ok": False, "error": str(exc), "devices": []}
+
+# The router's own "Save and Reboot" (System Tools > Configuration File):
+# saves the running config, then restarts. The router drops the connection
+# as it goes down, so a timeout or reset after sending counts as sent.
+ROUTER_REBOOT_PAGE = "html/ssmp/cfgfile/cfgfile.asp"
+ROUTER_REBOOT_CGI = ("set.cgi?x=InternetGatewayDevice.X_HW_DEBUG.SSP.DBSave"
+                     "&y=InternetGatewayDevice.X_HW_DEBUG.SMP.DM.ResetBoard&RequestFile=" + ROUTER_REBOOT_PAGE)
+SERVER_REBOOT_DELAY = 5   # seconds between the router and the server reboot
+
+def router_reboot():
+    """Restart the router. Raises RouterError if the command could not be sent."""
+    def go(s):
+        token = s.page_token(s.request("/" + ROUTER_REBOOT_PAGE))
+        try:
+            s.request("/" + ROUTER_REBOOT_CGI, {"x.X_HW_Token": token}, timeout=15)
+        except urllib.error.HTTPError as exc:
+            raise RouterError(f"Router refused the reboot (HTTP {exc.code}).")
+        except (TimeoutError, socket.timeout, ConnectionError, urllib.error.URLError, http.client.RemoteDisconnected):
+            pass   # the router went down mid-answer
+        return True
+    router_call(go)
+    with _ROUTER_LOCK:
+        _ROUTER_HUB["s"] = None   # that login died with the router; no logout
+    log_event("router", "Router restarting", "Back in about 2-3 minutes", level="warn", auto=False)
+    return True
+
+def _reboot_server_later(delay):
+    def run():
+        time.sleep(delay)
+        subprocess.run(["sudo", "reboot"], check=False, timeout=60)
+    threading.Thread(target=run, name="server-reboot", daemon=True).start()
+
+def reboot_router_and_server():
+    """Router first; only if that command went out, the server SERVER_REBOOT_DELAY s later."""
+    router_reboot()
+    log_event("server", "Server rebooting", f"{SERVER_REBOOT_DELAY} s after the router", level="warn", auto=False)
+    _reboot_server_later(SERVER_REBOOT_DELAY)
+    return True
 
 def router_set_blocked(mac, block, name=""):
     mac = (mac or "").strip().lower().replace("-", ":")
@@ -815,7 +853,7 @@ NOTIFY_CATEGORIES = [   # key, event kinds, label, on by default
     ("schedules", {"schedule"}, "Device block schedules", True),
     ("devices", {"device_new"}, "New device on the network", True),
     ("fiber", {"fiber", "internet"}, "Fiber and internet", True),
-    ("system", {"disk", "temperature", "server"}, "Disk, temperature and reboots", True),
+    ("system", {"disk", "temperature", "server", "router"}, "Disk, temperature and reboots", True),
 ]
 NOTIFY_FLAGS = [        # key, label, default
     ("manual", "Also notify for changes made by hand from the dashboard or app", False),
@@ -4033,6 +4071,12 @@ function loadEvents() {
             : '<div class="ip-note">No events yet. Fiber, internet, service, disk and new-device changes appear here.</div>';
     }).catch(() => {});
 }
+function rebootAction(name, question) {
+    if (!confirm(question)) return;
+    fetch('/action/' + name, {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
+        .then(r => r.json()).then(j => alert(j.message || j.error || 'Done'))
+        .catch(() => alert('Sent. The connection dropped, which is expected while restarting.'));
+}
 function loadNotifyRules(save) {
     const box = document.getElementById('ev_notify_list');
     if (!box) return;
@@ -5258,6 +5302,18 @@ function copyIp(btn) {
                         <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93s3.05-7.44 7-7.93v15.86zm2-15.86c1.03.52 2 1.34 2.76 2.39H17V5.08l-2.35 1.55c-1.55-1.01-3.4-1.56-5.32-1.56C7.79 5.07 5 7.86 5 11.4s2.79 6.33 6.33 6.33c1.92 0 3.77-.55 5.32-1.56l2.35 1.55v-2.05c-.76 1.05-1.73 1.87-2.76 2.39v.01z"/>
                     </svg>
                     Reboot OS
+                </a>
+                <a href="javascript:void(0)" class="action-btn reboot" onclick="rebootAction('router_reboot', 'Restart the router? Internet and Wi-Fi go down for about 2-3 minutes.'); return false;">
+                    <svg viewBox="0 0 24 24" fill="currentColor">
+                        <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93s3.05-7.44 7-7.93v15.86zm2-15.86c1.03.52 2 1.34 2.76 2.39H17V5.08l-2.35 1.55c-1.55-1.01-3.4-1.56-5.32-1.56C7.79 5.07 5 7.86 5 11.4s2.79 6.33 6.33 6.33c1.92 0 3.77-.55 5.32-1.56l2.35 1.55v-2.05c-.76 1.05-1.73 1.87-2.76 2.39v.01z"/>
+                    </svg>
+                    Reboot Router
+                </a>
+                <a href="javascript:void(0)" class="action-btn reboot" onclick="rebootAction('reboot_all', 'Restart the router, then the server 5 seconds later? Everything is down for a few minutes.'); return false;">
+                    <svg viewBox="0 0 24 24" fill="currentColor">
+                        <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93s3.05-7.44 7-7.93v15.86zm2-15.86c1.03.52 2 1.34 2.76 2.39H17V5.08l-2.35 1.55c-1.55-1.01-3.4-1.56-5.32-1.56C7.79 5.07 5 7.86 5 11.4s2.79 6.33 6.33 6.33c1.92 0 3.77-.55 5.32-1.56l2.35 1.55v-2.05c-.76 1.05-1.73 1.87-2.76 2.39v.01z"/>
+                    </svg>
+                    Reboot Router + Server
                 </a>
                 <a href="javascript:void(0)" id="upd_btn" data-state="{{upd.state}}" class="action-btn update{{ ' needs-reboot' if upd.state == 'reboot' else '' }}{{ ' is-running' if upd.state == 'running' else '' }}" onclick="updateClick('os'); return false;">
                     <svg viewBox="0 0 24 24" fill="currentColor">
@@ -6602,6 +6658,20 @@ def action(name):
         ok = start_os_update() if name == "update_system" else start_pihole_update()
         if request.headers.get("X-Requested-With") == "XMLHttpRequest" or request.method == "POST":
             return jsonify({"status": "success" if ok else "error", "action": name})
+        return redirect("/dashboard")
+    if name in ("router_reboot", "reboot_all"):
+        try:
+            if name == "router_reboot":
+                router_reboot()
+                msg = "Router is restarting. Internet is back in about 2-3 minutes."
+            else:
+                reboot_router_and_server()
+                msg = f"Router is restarting; the server restarts in {SERVER_REBOOT_DELAY} seconds."
+            ok, code = True, 200
+        except (RouterError, OSError) as exc:
+            ok, code, msg = False, 502, f"Router reboot failed: {exc}. Nothing was restarted."
+        if wants_json:
+            return jsonify({"status": "success" if ok else "error", "ok": ok, "action": name, "message": msg, "error": None if ok else msg}), code
         return redirect("/dashboard")
     if name.startswith(("group_on/", "group_off/")):
         group_action, gid_text = name.split("/", 1)
