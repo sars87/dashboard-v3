@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v13.0"
+VERSION = "v13.1"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -799,7 +799,78 @@ def list_events(since=0, limit=100, kinds=None):
     if kinds:
         rows = [r for r in rows if r.get("kind") in kinds]
     limit = max(1, min(int(limit), 500))
-    return {"ok": True, "last_id": last_id, "events": list(reversed(rows[-limit:]))}
+    rules = notify_rules()
+    out = [dict(r, notify=event_should_notify(r, rules)) for r in reversed(rows[-limit:])]
+    return {"ok": True, "last_id": last_id, "events": out, "notify": {"unreachable": rules["unreachable"]}}
+
+# --- Phone notifications are decided here, on the server: each event in
+#     /api/v1/events carries notify=true/false and the app only follows it.
+#     Edited from the web dashboard (Event Log -> Phone notifications). ---
+NOTIFY_FILE = "/home/saif/.dashboard_notify.json"
+NOTIFY_CATEGORIES = [   # key, event kinds, label, on by default
+    ("youtube", {"youtube"}, "YouTube block turning on or off", True),
+    ("blocklists", {"blocklist"}, "Other Pi-hole block groups on or off (games, Google Play…)", True),
+    ("pihole", {"pihole"}, "Pi-hole ad blocking on or off", True),
+    ("services", {"service"}, "Services starting or stopping (Tailscale, VPN, Jellyfin…)", True),
+    ("schedules", {"schedule"}, "Device block schedules", True),
+    ("devices", {"device_new"}, "New device on the network", True),
+    ("fiber", {"fiber", "internet"}, "Fiber and internet", True),
+    ("system", {"disk", "temperature", "server"}, "Disk, temperature and reboots", True),
+]
+NOTIFY_FLAGS = [        # key, label, default
+    ("manual", "Also notify for changes made by hand from the dashboard or app", False),
+    ("unreachable", "Phone: server unreachable for 30 minutes, and back", False),
+]
+_NOTIFY_LOCK = threading.Lock()
+
+def notify_rules():
+    saved = _load_json(NOTIFY_FILE, {})
+    saved = saved if isinstance(saved, dict) else {}
+    rules = {k: bool(saved.get(k, d)) for k, _, _, d in NOTIFY_CATEGORIES}
+    rules.update({k: bool(saved.get(k, d)) for k, _, d in NOTIFY_FLAGS})
+    return rules
+
+def save_notify_rules(data):
+    with _NOTIFY_LOCK:
+        rules = notify_rules()
+        for k in rules:
+            if k in data:
+                rules[k] = bool(data[k])
+        _save_json(NOTIFY_FILE, rules)
+    return rules
+
+def notify_rules_payload():
+    rules = notify_rules()
+    return {"ok": True, "rules": rules,
+            "categories": [{"key": k, "label": label, "on": rules[k]} for k, _, label, _ in NOTIFY_CATEGORIES],
+            "flags": [{"key": k, "label": label, "on": rules[k]} for k, label, _ in NOTIFY_FLAGS]}
+
+def event_should_notify(e, rules=None):
+    rules = rules or notify_rules()
+    kind = e.get("kind")
+    if kind == "server" and str(e.get("title", "")).startswith("Dashboard"):
+        return False                      # dashboard restart, not a reboot
+    if kind in ("device_block", "wol"):  # always done by hand
+        return rules["manual"]
+    cat = next((k for k, kinds, _, _ in NOTIFY_CATEGORIES if kind in kinds), None)
+    if not cat or not rules.get(cat):
+        return False
+    if e.get("auto") is False and not rules["manual"]:
+        return False
+    return True
+
+# Changes started from the dashboard or app are marked by hand, so the watcher
+# can tell them apart from cron jobs, timers and Pi-hole's own pause timer.
+_MANUAL_AT = {}
+MANUAL_WINDOW = 180
+
+def note_manual(*keys):
+    now = time.time()
+    for k in keys:
+        _MANUAL_AT[k] = now
+
+def recent_manual(key):
+    return time.time() - _MANUAL_AT.get(key, 0) < MANUAL_WINDOW
 
 # --- Device names and groups chosen in the app (the router's own names are
 #     often empty or cryptic). ---
@@ -1109,8 +1180,9 @@ def watch_tick(n=0):
         if state == "unknown":    # systemctl gave no answer (slow or busy), not a real stop
             continue
         _watch_change(f"svc:{unit}", state, lambda p, v, label=label, level=level, unit=unit: (
-            log_event("service", f"{label} stopped", f"{unit}: {v}", level=level, unit=unit) if p == "active"
-            else log_event("service", f"{label} is running", unit, unit=unit) if v == "active" else None))
+            log_event("service", f"{label} stopped", f"{unit}: {v}", level=level, unit=unit, auto=not recent_manual(f"svc:{unit}")) if p == "active"
+            else log_event("service", f"{label} is running", unit, unit=unit, auto=not recent_manual(f"svc:{unit}")) if v == "active" else None))
+    watch_pihole()
     d = disk()
     _watch_change("disk_high", d >= DISK_WARN_PCT, lambda p, v: log_event(
         "disk", f"Disk {d}% full" if v else f"Disk back to {d}%", "Free some space on the server." if v else "",
@@ -1120,6 +1192,32 @@ def watch_tick(n=0):
         "temperature", f"Server hot: {t}°C" if v else f"Server temperature normal: {t}°C", level="warn" if v else "info"))
     if ROUTER_URL and ROUTER_USER and ROUTER_PASSWORD and n % WATCH_DEVICES_EVERY == 0:
         router_devices(fresh=True)
+
+def _group_event(name, on):
+    auto = not recent_manual("groups")
+    if "youtube" in name.lower():
+        log_event("youtube", "YouTube blocked" if on else "YouTube unblocked", f"Pi-hole group {name}",
+                  level="info", group=name, auto=auto)
+    else:
+        log_event("blocklist", f"{name} turned on" if on else f"{name} turned off", f"Pi-hole group {name}",
+                  level="info", group=name, auto=auto)
+
+def watch_pihole():
+    """Block groups switched by cron jobs, timers or by hand, and ad blocking."""
+    for g in pihole_groups():
+        if str(g.get("id")) in ("", "0") or g.get("enabled") not in ("0", "1"):
+            continue
+        name = str(g.get("name") or g.get("id"))
+        _watch_change(f"grp:{g['id']}", g["enabled"] == "1", lambda p, v, name=name: _group_event(name, v))
+    state = pihole()
+    if state in ("Enabled", "Disabled"):
+        def changed(p, v):
+            pause = (pihole_pause_state() if v == "Disabled" else None) or {}
+            mins = max(1, round((pause.get("ends_at", 0) - time.time()) / 60)) if pause.get("ends_at") else 0
+            log_event("pihole", "Pi-hole blocking on" if v == "Enabled" else "Pi-hole blocking off",
+                      f"Paused for {mins} min" if mins else "", level="info" if v == "Enabled" else "warn",
+                      auto=not recent_manual("pihole"))
+        _watch_change("pihole_blocking", state, changed)
 
 def event_watcher():
     time.sleep(15)
@@ -3765,6 +3863,10 @@ HTML = '''
         .ev-list { max-height:340px; overflow-y:auto; }
         .ev-row { display:flex; gap:10px; align-items:flex-start; padding:8px 0; border-top:1px dashed var(--border, rgba(0,0,0,0.08)); font-size:13px; }
         .ev-row:first-child { border-top:none; }
+        .ev-notify { margin-top:12px; font-size:13px; }
+        .ev-notify summary { cursor:pointer; font-weight:600; }
+        .ev-nrow { display:flex; gap:8px; align-items:center; padding:5px 0; }
+        .ev-notify hr { border:none; border-top:1px dashed var(--border, rgba(0,0,0,0.1)); margin:6px 0; }
         .ev-dot { width:9px; height:9px; border-radius:50%; margin-top:5px; flex:none; background:#16b67a; }
         .ev-dot.warn { background:#f5a524; } .ev-dot.critical { background:#ef4565; }
         .ev-t { font-weight:700; color:var(--text); } .ev-d { color:var(--text-muted); font-size:12px; }
@@ -3910,6 +4012,15 @@ function loadEvents() {
         const ev = (j && j.events) || [];
         box.innerHTML = ev.length ? ev.map(e => `<div class="ev-row"><span class="ev-dot ${rtEsc(e.level)}"></span><div><div class="ev-t">${rtEsc(e.title)}</div>${e.detail ? `<div class="ev-d">${rtEsc(e.detail)}</div>` : ''}</div><span class="ev-time">${rtEsc(String(e.time || '').slice(5, 16))}</span></div>`).join('')
             : '<div class="ip-note">No events yet. Fiber, internet, service, disk and new-device changes appear here.</div>';
+    }).catch(() => {});
+}
+function loadNotifyRules(save) {
+    const box = document.getElementById('ev_notify_list');
+    if (!box) return;
+    const opts = save ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(save)} : {};
+    fetch('/api/notify-rules', opts).then(r => r.json()).then(j => {
+        const row = (x) => `<label class="ev-nrow"><input type="checkbox" ${x.on ? 'checked' : ''} onchange="loadNotifyRules({'${rtEsc(x.key)}': this.checked})"> ${rtEsc(x.label)}</label>`;
+        box.innerHTML = (j.categories || []).map(row).join('') + '<hr>' + (j.flags || []).map(row).join('');
     }).catch(() => {});
 }
 window.addEventListener('DOMContentLoaded', () => {
@@ -4102,6 +4213,11 @@ function copyIp(btn) {
                 <button type="button" class="ip-copy" style="margin-inline-start:auto" onclick="loadEvents()">Refresh</button>
             </div>
             <div id="ev_list" class="ev-list"><div class="ip-note">Loading…</div></div>
+            <details class="ev-notify" id="ev_notify" ontoggle="if(this.open) loadNotifyRules()">
+                <summary>Phone notifications (إشعارات الموبايل)</summary>
+                <div class="ip-note">The app sends a notification only for what is ticked here. It checks about every 15 minutes.</div>
+                <div id="ev_notify_list"></div>
+            </details>
         </section>
 
         <!-- Live Bandwidth -->
@@ -6023,6 +6139,7 @@ def youtube_save_api():
             except OSError: pass
         if install_result.returncode != 0:
             return jsonify({"ok": False, "error": install_result.stderr[-500:] or "Cannot install policy file"}), 500
+        note_manual("groups")
         result = subprocess.run(["sudo", "python3", YOUTUBE_POLICY_BIN, "apply"], capture_output=True, text=True, timeout=40, check=False)
         drop_status_cache()
         state = json.loads(result.stdout.strip() or "{}")
@@ -6035,6 +6152,7 @@ def youtube_save_api():
 def youtube_toggle_api():
     if not logged(): return jsonify({"ok": False, "error": "Not logged in"}), 401
     payload = request.get_json(silent=True) or {}
+    note_manual("groups")
     try:
         result = subprocess.run(["sudo", "python3", YOUTUBE_POLICY_BIN, "apply", "--force", "on" if payload.get("enabled") else "off"], capture_output=True, text=True, timeout=40, check=False)
         drop_status_cache()
@@ -6136,6 +6254,7 @@ def control_service(sname, action):
 
 def _control_service(sname, action):
     if sname in SERVICE_ALLOWLIST and action in {"start", "stop", "restart"}:
+        note_manual(f"svc:{sname}")
         try:
             result = subprocess.run(["sudo", "systemctl", action, sname],
                                     check=False, capture_output=True, text=True, timeout=20)
@@ -6305,6 +6424,7 @@ def _pihole_pause(minutes):
     # Pi-hole accepts duration strings such as "30m" and schedules its own
     # automatic re-enable, so the timer survives a dashboard restart.
     if 1 <= minutes <= 1440:
+        note_manual("pihole")
         result = subprocess.run(["sudo", "pihole", "disable", f"{minutes}m"], check=False)
         if result.returncode == 0:
             with open(PIHOLE_PAUSE_STATE, "w") as f:
@@ -6431,11 +6551,20 @@ def _docker_action(action, container_id):
             pass
     return False
 
+_ACTION_HINTS = {"youtube": ("groups",), "group": ("groups",), "pihole": ("pihole",),
+                 "vpn": ("svc:openvpn-client@proton",), "jellyfin": ("svc:jellyfin",), "ftp": ("svc:filebrowser",),
+                 "tailscale": ("svc:tailscaled",),
+                 "restart": ("svc:openvpn-client@proton", "svc:jellyfin", "svc:filebrowser")}
+
+def _note_action(name):
+    note_manual(*_ACTION_HINTS.get(re.split(r"[_/]", name, 1)[0], ()))
+
 @app.route("/action/<path:name>", methods=["GET", "POST"])
 def action(name):
     if not logged():
         return redirect("/")
     wants_json = request.headers.get("X-Requested-With") == "XMLHttpRequest" or request.method == "POST"
+    _note_action(name)
     if name == "pihole_on":
         clear_pihole_pause_state()
     if name == "rollback":
@@ -6573,7 +6702,7 @@ def api_router_block():
         router_set_blocked(data.get("mac"), True, str(data.get("name", "")))
     except RouterError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
-    log_event("device_block", f"{data.get('name') or data.get('mac')} blocked", "Blocked from the app", mac=_norm_mac(data.get("mac")))
+    log_event("device_block", f"{data.get('name') or data.get('mac')} blocked", "Blocked from the app", mac=_norm_mac(data.get("mac")), auto=False)
     return jsonify(router_devices(fresh=True))
 
 @app.route("/api/v1/router/unblock", methods=["POST"])
@@ -6584,7 +6713,7 @@ def api_router_unblock():
         return jsonify({"ok": False, "error": str(exc)}), 400
     mac = _norm_mac(_api_json().get("mac"))
     schedule_forget(mac)
-    log_event("device_block", f"{_api_json().get('name') or (device_meta().get(mac, {}).get('name')) or mac} unblocked", "Unblocked from the app", mac=mac)
+    log_event("device_block", f"{_api_json().get('name') or (device_meta().get(mac, {}).get('name')) or mac} unblocked", "Unblocked from the app", mac=mac, auto=False)
     return jsonify(router_devices(fresh=True))
 
 @app.route("/api/v1/router/status")
@@ -6768,6 +6897,18 @@ def events_web_api():
         return jsonify({"ok": False, "error": "login required"}), 401
     return jsonify(list_events(0, 60))
 
+@app.route("/api/v1/notify-rules")
+def api_notify_rules():
+    return jsonify(notify_rules_payload())
+
+@app.route("/api/notify-rules", methods=["GET", "POST"])
+def notify_rules_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    if request.method == "POST":
+        save_notify_rules(request.get_json(silent=True) or {})
+    return jsonify(notify_rules_payload())
+
 @app.route("/api/v1/widget")
 def api_widget():
     return jsonify(widget_payload())
@@ -6790,7 +6931,7 @@ def api_wol():
         return jsonify({"ok": False, "error": str(exc)}), 400
     except OSError as exc:
         return jsonify({"ok": False, "error": f"Could not send the packet: {exc}"}), 500
-    log_event("wol", f"Wake-on-LAN sent to {data.get('name') or _norm_mac(data.get('mac'))}", ", ".join(targets), mac=_norm_mac(data.get("mac")))
+    log_event("wol", f"Wake-on-LAN sent to {data.get('name') or _norm_mac(data.get('mac'))}", ", ".join(targets), mac=_norm_mac(data.get("mac")), auto=False)
     return jsonify({"ok": True, "sent_to": targets})
 
 @app.route("/api/v1/schedules", methods=["GET"])
@@ -6803,7 +6944,7 @@ def api_schedule_add():
         saved = save_schedule(_api_json())
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
-    log_event("schedule", f"Schedule \"{saved['name']}\" created", f"{saved['start']}–{saved['end']}")
+    log_event("schedule", f"Schedule \"{saved['name']}\" created", f"{saved['start']}–{saved['end']}", auto=False)
     return jsonify({"ok": True, "schedule": saved, **schedules_payload()})
 
 @app.route("/api/v1/schedules/<sid>", methods=["POST"])
