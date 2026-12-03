@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v13.4"
+VERSION = "v13.5"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -169,7 +169,9 @@ class RouterSession:
         return False
 
     def page_token(self, html):
-        m = re.search(r'id="hwonttoken" value="([^"]+)"', html)
+        # Attribute order differs between pages (some put name= between id= and value=).
+        tag = re.search(r'<input\b[^>]*\bid="hwonttoken"[^>]*>', html)
+        m = re.search(r'\bvalue="([^"]+)"', tag.group(0)) if tag else None
         if not m:
             raise RouterError("Router page had no form token.")
         return m.group(1)
@@ -6699,6 +6701,7 @@ def action(name):
             ok, code = True, 200
         except (RouterError, OSError) as exc:
             ok, code, msg = False, 502, f"Router reboot failed: {exc}. Nothing was restarted."
+            log_event("router", "Router reboot failed", f"{exc}. Nothing was restarted.", level="critical", auto=False)
         if wants_json:
             return jsonify({"status": "success" if ok else "error", "ok": ok, "action": name, "message": msg, "error": None if ok else msg}), code
         return redirect("/dashboard")
