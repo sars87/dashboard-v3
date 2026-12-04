@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v13.5"
+VERSION = "v13.6"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -430,21 +430,25 @@ ROUTER_REBOOT_CGI = ("set.cgi?x=InternetGatewayDevice.X_HW_DEBUG.SSP.DBSave"
 SERVER_REBOOT_DELAY = 5   # seconds between the router and the server reboot
 
 def router_reboot():
-    """Restart the router. Raises RouterError if the command could not be sent."""
+    """Restart the router and return when the command was sent (time.time()).
+    Raises RouterError if it could not be sent. The router never answers a
+    successful reboot, so waiting longer than SERVER_REBOOT_DELAY for it would
+    only delay the server's own reboot."""
     def go(s):
         token = s.page_token(s.request("/" + ROUTER_REBOOT_PAGE))
+        sent_at = time.time()
         try:
-            s.request("/" + ROUTER_REBOOT_CGI, {"x.X_HW_Token": token}, timeout=15)
+            s.request("/" + ROUTER_REBOOT_CGI, {"x.X_HW_Token": token}, timeout=SERVER_REBOOT_DELAY)
         except urllib.error.HTTPError as exc:
             raise RouterError(f"Router refused the reboot (HTTP {exc.code}).")
         except (TimeoutError, socket.timeout, ConnectionError, urllib.error.URLError, http.client.RemoteDisconnected):
             pass   # the router went down mid-answer
-        return True
-    router_call(go)
+        return sent_at
+    sent_at = router_call(go)
     with _ROUTER_LOCK:
         _ROUTER_HUB["s"] = None   # that login died with the router; no logout
     log_event("router", "Router restarting", "Back in about 2-3 minutes", level="warn", auto=False)
-    return True
+    return sent_at
 
 REBOOT_ANSWER_DELAY = 1.5   # lets the HTTP answer reach the phone before Wi-Fi drops
 
@@ -464,14 +468,14 @@ def _router_went_down(wait=60):
 def _reboot_worker(both):
     time.sleep(REBOOT_ANSWER_DELAY)
     try:
-        router_reboot()
+        sent_at = router_reboot()
     except (RouterError, OSError) as exc:
         log_event("router", "Router reboot failed", f"{exc}. The server was not restarted." if both else str(exc),
                   level="critical", auto=False)
         return
     if both:
         log_event("server", "Server rebooting", f"{SERVER_REBOOT_DELAY} s after the router", level="warn", auto=False)
-        time.sleep(SERVER_REBOOT_DELAY)
+        time.sleep(max(0, sent_at + SERVER_REBOOT_DELAY - time.time()))
         subprocess.run(["sudo", "reboot"], check=False, timeout=60)
     elif not _router_went_down():
         log_event("router", "Router did not restart", "It accepted the command but kept answering for 60 s.",
