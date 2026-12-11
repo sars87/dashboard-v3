@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v13.7"
+VERSION = "v13.9"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -891,6 +891,7 @@ NOTIFY_CATEGORIES = [   # key, event kinds, label, on by default
     ("devices", {"device_new"}, "New device on the network", True),
     ("fiber", {"fiber", "internet"}, "Fiber and internet", True),
     ("system", {"disk", "temperature", "server", "router"}, "Disk, temperature and reboots", True),
+    ("sound", {"sound"}, "Loud sound at home (server microphone)", True),
 ]
 NOTIFY_FLAGS = [        # key, label, default
     ("manual", "Also notify for changes made by hand from the dashboard or app", False),
@@ -4345,6 +4346,35 @@ function copyIp(btn) {
             </div>
         </section>
 
+        <!-- Sound level: the server microphone, level only, no audio -->
+        <section class="section" id="sound_section">
+            <div class="section-header">
+                <div class="section-icon green">
+                    <svg viewBox="0 0 24 24" fill="#8b5cf6"><path d="M7 18h2V6H7v12zm4 4h2V2h-2v20zm-8-8h2v-4H3v4zm12 4h2V6h-2v12zm4-8v4h2v-4h-2z"/></svg>
+                </div>
+                <h2 class="section-title">Sound Level <span id="snd_state" style="font-size:12px;color:var(--text-muted);font-weight:600;"></span></h2>
+            </div>
+            <div class="health-grid" style="grid-template-columns:1fr;">
+                <div class="health-card" style="--bar-color:#8b5cf6;">
+                    <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;">
+                        <div class="health-value" id="snd_now" style="font-variant-numeric:tabular-nums;">&#8226;&#8226;&#8226;</div>
+                        <div id="snd_vs" style="font-weight:700;font-size:13px;"></div>
+                        <div style="margin-left:auto;font-size:12px;color:var(--text-muted);">Threshold <b id="snd_thr">&#8212;</b> &#183; level only, no audio is recorded</div>
+                    </div>
+                    <div class="health-label" style="margin-top:10px;">Last 2 minutes (live, every second)</div>
+                    <canvas id="snd_live" style="width:100%;height:110px;display:block;margin-top:6px;"></canvas>
+                    <div class="health-label" style="margin-top:14px;">Last 24 hours (per minute: loudest second and average)</div>
+                    <canvas id="snd_day" style="width:100%;height:200px;display:block;margin-top:6px;"></canvas>
+                    <div style="display:flex;gap:16px;font-size:12px;color:var(--text-muted);margin-top:6px;flex-wrap:wrap;">
+                        <span><span style="display:inline-block;width:14px;height:3px;background:#f59e0b;vertical-align:middle;"></span> Loudest second</span>
+                        <span><span style="display:inline-block;width:14px;height:3px;background:#8b5cf6;vertical-align:middle;"></span> Average</span>
+                        <span><span style="display:inline-block;width:14px;height:3px;background:#ef4444;vertical-align:middle;"></span> Alert threshold</span>
+                        <span id="snd_day_hover" style="margin-left:auto;font-variant-numeric:tabular-nums;"></span>
+                    </div>
+                </div>
+            </div>
+        </section>
+
         <!-- Network Quota & Total Traffic Tracker -->
         <section class="section" style="padding:16px 20px;">
             <div class="section-header" style="margin-bottom:12px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
@@ -5753,6 +5783,112 @@ function copyIp(btn) {
             }catch(e){}
         }
         setInterval(pollNet, 1500); pollNet();
+
+        // ---- Sound level charts ----
+        const SND_MIN = -80, SND_MAX = 0;
+        let _sndLive = [], _sndDay = [], _sndThr = -35, _sndDayHover = null;
+        function sndCanvas(id){
+            const c = document.getElementById(id); if(!c) return null;
+            const r = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+            if(c.width !== Math.round(w*r) || c.height !== Math.round(h*r)){ c.width = Math.round(w*r); c.height = Math.round(h*r); }
+            const ctx = c.getContext('2d'); ctx.setTransform(r,0,0,r,0,0); ctx.clearRect(0,0,w,h);
+            return {ctx, w, h};
+        }
+        function sndAxes(g, padL, padB, x0, x1, xLabel){
+            const {ctx, w, h} = g, Y = v => (h-padB) - (Math.min(SND_MAX, Math.max(SND_MIN, v)) - SND_MIN)/(SND_MAX-SND_MIN)*(h-padB-6);
+            ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = getComputedStyle(document.body).getPropertyValue('--text-muted') || '#888';
+            ctx.strokeStyle = 'rgba(128,128,128,0.18)'; ctx.lineWidth = 1;
+            [-60,-40,-20].forEach(v => { ctx.beginPath(); ctx.moveTo(padL, Y(v)); ctx.lineTo(w, Y(v)); ctx.stroke(); ctx.fillText(v + ' dB', 0, Y(v)+4); });
+            ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 1.5; ctx.setLineDash([5,4]);
+            ctx.beginPath(); ctx.moveTo(padL, Y(_sndThr)); ctx.lineTo(w, Y(_sndThr)); ctx.stroke(); ctx.setLineDash([]);
+            return Y;
+        }
+        function sndLine(ctx, pts, X, Y, color, width, fill){
+            if(pts.length < 2) return;
+            ctx.beginPath(); let started = false, prevT = null;
+            pts.forEach(p => {
+                const gap = prevT !== null && p[0] - prevT > p.gap;
+                (!started || gap) ? ctx.moveTo(X(p[0]), Y(p[1])) : ctx.lineTo(X(p[0]), Y(p[1]));
+                started = true; prevT = p[0];
+            });
+            ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineJoin = 'round'; ctx.stroke();
+        }
+        function drawSndLive(){
+            const g = sndCanvas('snd_live'); if(!g) return;
+            const padL = 44, padB = 4, now = Date.now()/1000, x0 = now - 120;
+            const Y = sndAxes(g, padL, padB);
+            const X = t => padL + (t - x0)/120*(g.w - padL);
+            const pts = _sndLive.filter(p => p[0] >= x0).map(p => Object.assign([p[0], p[1]], {gap: 5}));
+            sndLine(g.ctx, pts, X, Y, '#8b5cf6', 2);
+        }
+        function drawSndDay(){
+            const g = sndCanvas('snd_day'); if(!g) return;
+            const padL = 44, padB = 18, now = Date.now()/1000, x0 = now - 86400;
+            const Y = sndAxes(g, padL, padB);
+            const X = t => padL + (t - x0)/86400*(g.w - padL);
+            const ctx = g.ctx;
+            for(let k = Math.ceil(x0/10800)*10800; k <= now; k += 10800){
+                const d = new Date(k*1000), lbl = String(d.getHours()).padStart(2,'0') + ':00';
+                ctx.fillText(lbl, Math.min(g.w-30, X(k)-15), g.h-3);
+            }
+            const pts = _sndDay.filter(p => p[0] >= x0);
+            sndLine(ctx, pts.map(p => Object.assign([p[0]+30, p[2]], {gap: 180})), X, Y, '#8b5cf6', 1.5);
+            sndLine(ctx, pts.map(p => Object.assign([p[0]+30, p[1]], {gap: 180})), X, Y, '#f59e0b', 1.5);
+            if(_sndDayHover){
+                const hx = X(_sndDayHover[0]+30);
+                ctx.strokeStyle = 'rgba(128,128,128,0.6)'; ctx.lineWidth = 1;
+                ctx.beginPath(); ctx.moveTo(hx, 0); ctx.lineTo(hx, g.h-padB); ctx.stroke();
+            }
+        }
+        function sndApply(d){
+            if(d.settings) _sndThr = d.settings.threshold;
+            document.getElementById('snd_thr').textContent = _sndThr + ' dB';
+            const st = document.getElementById('snd_state'), now = document.getElementById('snd_now'), vs = document.getElementById('snd_vs');
+            if(d.settings && !d.settings.enabled){ st.textContent = '(alerts off)'; now.textContent = 'Off'; vs.textContent = ''; return; }
+            if(!d.running){ st.textContent = d.error ? '(microphone error: ' + d.error + ')' : '(starting microphone…)'; return; }
+            st.textContent = '(microphone on)';
+            if(typeof d.level === 'number'){
+                const over = d.level >= _sndThr;
+                now.textContent = d.level.toFixed(0) + ' dB';
+                now.style.color = over ? '#ef4444' : '#10b981';
+                vs.textContent = over ? 'Above the threshold' : 'Below the threshold';
+                vs.style.color = now.style.color;
+            }
+            if(Array.isArray(d.live)){
+                const last = _sndLive.length ? _sndLive[_sndLive.length-1][0] : 0;
+                d.live.forEach(p => { if(p[0] > last) _sndLive.push(p); });
+                _sndLive = _sndLive.slice(-150);
+            }
+        }
+        async function pollSound(full){
+            if(document.hidden) return;
+            try{
+                const r = await fetch('/api/sound' + (full ? '' : '?live=1'), {cache:'no-store', credentials:'same-origin'});
+                if(!r.ok) return;
+                const d = await r.json();
+                sndApply(d);
+                if(full && Array.isArray(d.minutes)){ _sndDay = d.minutes; drawSndDay(); }
+                drawSndLive();
+            }catch(e){}
+        }
+        (function(){
+            const c = document.getElementById('snd_day'); if(!c) return;
+            c.addEventListener('mousemove', ev => {
+                const rect = c.getBoundingClientRect(), padL = 44;
+                const t = Date.now()/1000 - 86400 + (ev.clientX - rect.left - padL)/(rect.width - padL)*86400;
+                let best = null; _sndDay.forEach(p => { if(!best || Math.abs(p[0]+30-t) < Math.abs(best[0]+30-t)) best = p; });
+                if(!best || Math.abs(best[0]+30-t) > 600){ _sndDayHover = null; document.getElementById('snd_day_hover').textContent = ''; drawSndDay(); return; }
+                _sndDayHover = best;
+                const d = new Date(best[0]*1000);
+                document.getElementById('snd_day_hover').textContent = String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0') + '  loudest ' + best[1] + ' dB · average ' + best[2] + ' dB';
+                drawSndDay();
+            });
+            c.addEventListener('mouseleave', () => { _sndDayHover = null; document.getElementById('snd_day_hover').textContent = ''; drawSndDay(); });
+            window.addEventListener('resize', () => { drawSndLive(); drawSndDay(); });
+        })();
+        setInterval(() => pollSound(false), 1000);
+        setInterval(() => pollSound(true), 30000);
+        pollSound(true);
     </script>
 
     <!-- Loading Progress Overlay -->
@@ -7155,6 +7291,170 @@ def api_push_test():
                              tokens=[token] if token else None)
     return jsonify({"ok": sent > 0, "sent": sent, "error": "; ".join(errors) if errors and not sent else None})
 
+# --- Sound alerts: the server's own microphone. Only the LEVEL is computed,
+#     once per second, in memory; no audio is ever stored or sent. A level
+#     above the threshold for `duration` seconds becomes a "sound" event
+#     (push notification), then waits `cooldown_min` before the next one. ---
+SOUND_FILE = "/home/saif/.dashboard_sound.json"
+SOUND_HISTORY_FILE = "/home/saif/.dashboard_sound_history.json"
+SOUND_DEVICE = os.environ.get("SOUND_DEVICE", "plughw:0,0")
+SOUND_RATE = 16000
+SOUND_DEFAULTS = {"enabled": True, "threshold": -35, "duration": 3, "cooldown_min": 10, "boost": 1}
+_SOUND = {"level": None, "peak": None, "live": [], "minutes": [], "error": "", "running": False,
+          "over": 0, "last_alert": 0, "minute": None, "restart": False}
+_SOUND_LOCK = threading.Lock()
+
+def sound_settings():
+    saved = _load_json(SOUND_FILE, {})
+    saved = saved if isinstance(saved, dict) else {}
+    out = dict(SOUND_DEFAULTS)
+    for k, d in SOUND_DEFAULTS.items():
+        v = saved.get(k, d)
+        out[k] = bool(v) if isinstance(d, bool) else (v if isinstance(v, (int, float)) and not isinstance(v, bool) else d)
+    out["threshold"] = max(-80, min(0, int(out["threshold"])))
+    out["duration"] = max(1, min(30, int(out["duration"])))
+    out["cooldown_min"] = max(1, min(240, int(out["cooldown_min"])))
+    out["boost"] = max(0, min(3, int(out["boost"])))
+    return out
+
+def save_sound_settings(data):
+    cur = sound_settings()
+    for k in SOUND_DEFAULTS:
+        if k in data:
+            cur[k] = data[k]
+    _save_json(SOUND_FILE, cur)
+    cur = sound_settings()
+    _sound_apply_boost(cur["boost"])
+    return cur
+
+def _sound_apply_boost(steps):
+    # Internal Mic Boost: 0..3 steps of 12 dB. Too high and the laptop's own
+    # fan fills the meter; 1 kept a quiet room near -54 dB in testing.
+    try:
+        subprocess.run(["amixer", "-q", "-c", "0", "sset", "Internal Mic Boost", str(int(steps))],
+                       timeout=5, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+def _sound_second(rms_db, peak_db):
+    now = time.time()
+    st = sound_settings()
+    alert = None
+    with _SOUND_LOCK:
+        _SOUND["level"], _SOUND["peak"] = rms_db, peak_db
+        _SOUND["live"].append([int(now), rms_db])
+        del _SOUND["live"][:-120]
+        minute = int(now // 60) * 60
+        m = _SOUND["minute"]
+        if not m or m[0] != minute:
+            if m:
+                _SOUND["minutes"].append([m[0], round(m[1], 1), round(m[2] / m[3], 1)])
+                del _SOUND["minutes"][:-1440]
+            _SOUND["minute"] = [minute, rms_db, rms_db, 1]
+        else:
+            m[1] = max(m[1], rms_db)
+            m[2] += rms_db
+            m[3] += 1
+        if st["enabled"] and rms_db >= st["threshold"]:
+            _SOUND["over"] += 1
+        else:
+            _SOUND["over"] = 0
+        if (_SOUND["over"] >= st["duration"] and now - _SOUND["last_alert"] >= st["cooldown_min"] * 60):
+            _SOUND["last_alert"] = now
+            loudest = max(v for _, v in _SOUND["live"][-_SOUND["over"]:])
+            alert = (loudest, _SOUND["over"], st["threshold"])
+            _SOUND["over"] = 0
+    if alert:
+        log_event("sound", f"Loud sound: {alert[0]:.0f} dB for {alert[1]} s",
+                  f"Threshold {alert[2]} dB", level="warn", db=round(alert[0], 1))
+
+def sound_loop():
+    import array, math
+    hist = _load_json(SOUND_HISTORY_FILE, [])
+    if isinstance(hist, list):
+        cutoff = time.time() - 86400
+        _SOUND["minutes"] = [h for h in hist if isinstance(h, list) and len(h) == 3 and h[0] >= cutoff]
+    saved_at = time.time()
+    while True:
+        st = sound_settings()
+        if not st["enabled"]:
+            _SOUND.update(running=False, level=None, error="")
+            time.sleep(5)
+            continue
+        _sound_apply_boost(st["boost"])
+        try:
+            proc = subprocess.Popen(["arecord", "-q", "-D", SOUND_DEVICE, "-f", "S16_LE", "-r", str(SOUND_RATE), "-c", "1", "-t", "raw"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as exc:
+            _SOUND.update(running=False, error=f"Could not start the microphone: {exc}")
+            time.sleep(60)
+            continue
+        _SOUND.update(running=True, error="", restart=False)
+        need = SOUND_RATE * 2
+        skip = 2  # the first second after the mic opens always reads loud
+        try:
+            while sound_settings()["enabled"] and not _SOUND["restart"]:
+                chunk = proc.stdout.read(need)
+                if len(chunk) < need:
+                    break
+                if skip:
+                    skip -= 1
+                    continue
+                a = array.array("h", chunk)
+                rms = math.sqrt(sum(x * x for x in a) / len(a)) or 1e-9
+                peak = max(abs(min(a)), abs(max(a))) or 1
+                _sound_second(round(20 * math.log10(rms / 32768), 1), round(20 * math.log10(peak / 32768), 1))
+                del a, chunk
+                if time.time() - saved_at > 600:
+                    _save_json(SOUND_HISTORY_FILE, _SOUND["minutes"])
+                    saved_at = time.time()
+        finally:
+            proc.kill()
+            err = proc.stderr.read().decode("utf-8", "replace").strip() if proc.stderr else ""
+            proc.wait()
+        if err:
+            _SOUND["error"] = err.splitlines()[-1][:200]
+        _SOUND["running"] = False
+        time.sleep(5)
+
+def sound_payload():
+    with _SOUND_LOCK:
+        live = list(_SOUND["live"][-60:])
+        minutes = list(_SOUND["minutes"])
+        m = _SOUND["minute"]
+        if m:  # the minute in progress, so a day chart reaches "now"
+            minutes.append([m[0], round(m[1], 1), round(m[2] / m[3], 1)])
+        level, peak, error, running = _SOUND["level"], _SOUND["peak"], _SOUND["error"], _SOUND["running"]
+        last_alert = _SOUND["last_alert"]
+    return {"ok": True, "running": running, "error": error, "level": level, "peak": peak,
+            "live": live, "minutes": minutes, "last_alert": int(last_alert) or None,
+            "settings": sound_settings()}
+
+@app.route("/api/v1/sound")
+def api_sound():
+    return jsonify(sound_payload())
+
+@app.route("/api/sound")
+def sound_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    p = sound_payload()
+    with _SOUND_LOCK:
+        p["live"] = list(_SOUND["live"][-120:])  # the web chart shows 2 minutes
+    if request.args.get("live"):
+        p.pop("minutes", None)
+    return jsonify(p)
+
+@app.route("/api/v1/sound/settings", methods=["POST"])
+def api_sound_settings():
+    data = _api_json()
+    before = sound_settings()
+    after = save_sound_settings(data)
+    changes = ", ".join(f"{k} {before[k]} → {after[k]}" for k in after if before[k] != after[k])
+    if changes:
+        log_event("sound_settings", "Sound alert settings changed", changes, auto=False)
+    return jsonify(sound_payload())
+
 @app.route("/api/v1/widget")
 def api_widget():
     return jsonify(widget_payload())
@@ -7223,4 +7523,5 @@ if __name__ == "__main__":
     threading.Thread(target=router_live_loop, name="router-live", daemon=True).start()
     threading.Thread(target=schedule_loop, name="schedules", daemon=True).start()
     threading.Thread(target=event_watcher, name="event-watcher", daemon=True).start()
+    threading.Thread(target=sound_loop, name="sound", daemon=True).start()
     app.run(host="0.0.0.0", port=8088, threaded=True)
