@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v13.6"
+VERSION = "v13.7"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -863,6 +863,7 @@ def log_event(kind, title, detail="", level="info", **extra):
         cutoff = now - EVENTS_DAYS * 86400
         rows = [r for r in rows if r.get("t", 0) >= cutoff][-EVENTS_KEEP:]
         _save_json(EVENTS_FILE, rows)
+    push_event_async(event)
     return event
 
 def list_events(since=0, limit=100, kinds=None):
@@ -7033,6 +7034,126 @@ def notify_rules_web_api():
     if request.method == "POST":
         save_notify_rules(request.get_json(silent=True) or {})
     return jsonify(notify_rules_payload())
+
+# --- Push notifications to the app through Firebase Cloud Messaging.
+#     The server only makes outgoing HTTPS calls to Google, like Telegram.
+#     The service-account key stays in /etc/dashboard (never in this repo);
+#     its path can be changed with FCM_SERVICE_ACCOUNT in dashboard.env. ---
+FCM_KEY_FILE = os.environ.get("FCM_SERVICE_ACCOUNT", "/etc/dashboard/fcm-service-account.json")
+PUSH_TOKENS_FILE = "/home/saif/.dashboard_push_tokens.json"
+_PUSH_LOCK = threading.Lock()
+_FCM_AUTH = {"token": None, "exp": 0}
+
+def _fcm_key():
+    try:
+        with open(FCM_KEY_FILE) as fh:
+            key = json.load(fh)
+        return key if key.get("private_key") and key.get("client_email") else None
+    except (OSError, ValueError):
+        return None
+
+def push_configured():
+    return _fcm_key() is not None
+
+def _fcm_access_token(key):
+    if _FCM_AUTH["token"] and time.time() < _FCM_AUTH["exp"] - 120:
+        return _FCM_AUTH["token"]
+    import jwt  # PyJWT with cryptography, both from the system packages
+    now = int(time.time())
+    assertion = jwt.encode({"iss": key["client_email"], "scope": "https://www.googleapis.com/auth/firebase.messaging",
+                            "aud": key.get("token_uri", "https://oauth2.googleapis.com/token"), "iat": now, "exp": now + 3600},
+                           key["private_key"], algorithm="RS256")
+    body = urlencode({"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion}).encode()
+    with urllib.request.urlopen(key.get("token_uri", "https://oauth2.googleapis.com/token"), data=body, timeout=15) as r:
+        res = json.loads(r.read())
+    _FCM_AUTH.update(token=res["access_token"], exp=now + int(res.get("expires_in", 3600)))
+    return _FCM_AUTH["token"]
+
+def push_tokens():
+    rows = _load_json(PUSH_TOKENS_FILE, {})
+    return rows if isinstance(rows, dict) else {}
+
+def push_register(token, name=""):
+    token = str(token or "").strip()
+    if not (20 <= len(token) <= 4096) or not re.fullmatch(r"[A-Za-z0-9_:\-\.]+", token):
+        raise ValueError("Invalid push token.")
+    with _PUSH_LOCK:
+        rows = push_tokens()
+        old = rows.get(token, {})
+        rows[token] = {"name": str(name or old.get("name", ""))[:60], "added": old.get("added", int(time.time())), "seen": int(time.time())}
+        _save_json(PUSH_TOKENS_FILE, rows)
+    return len(rows)
+
+def push_unregister(token):
+    with _PUSH_LOCK:
+        rows = push_tokens()
+        rows.pop(str(token or ""), None)
+        _save_json(PUSH_TOKENS_FILE, rows)
+
+def push_send(data, tokens=None):
+    """Send a data message to every registered phone. Returns (sent, errors)."""
+    key = _fcm_key()
+    if not key:
+        return 0, ["Firebase is not set up on the server."]
+    tokens = list(push_tokens()) if tokens is None else tokens
+    if not tokens:
+        return 0, ["No phone has registered for notifications yet."]
+    try:
+        access = _fcm_access_token(key)
+    except Exception as exc:
+        return 0, [f"Firebase login failed: {exc}"]
+    url = f"https://fcm.googleapis.com/v1/projects/{key['project_id']}/messages:send"
+    payload = {k: str(v) for k, v in data.items() if v is not None}
+    sent, errors, dead = 0, [], []
+    for tok in tokens:
+        msg = {"message": {"token": tok, "data": payload, "android": {"priority": "high", "ttl": "86400s"}}}
+        req = urllib.request.Request(url, data=json.dumps(msg).encode(), method="POST",
+                                     headers={"Authorization": f"Bearer {access}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15):
+                sent += 1
+        except urllib.error.HTTPError as exc:
+            text = exc.read().decode("utf-8", "replace")
+            if exc.code == 404 or "UNREGISTERED" in text:
+                dead.append(tok)          # app uninstalled or token replaced
+            else:
+                errors.append(f"HTTP {exc.code}")
+                if exc.code == 401:
+                    _FCM_AUTH["token"] = None
+        except OSError as exc:
+            errors.append(str(exc))
+    for tok in dead:
+        push_unregister(tok)
+    return sent, errors
+
+def push_event_async(event):
+    if not push_configured() or not push_tokens() or not event_should_notify(event):
+        return
+    data = {"type": "event", "id": event.get("id"), "kind": event.get("kind"), "level": event.get("level"),
+            "title": event.get("title"), "detail": event.get("detail", ""), "t": event.get("t"),
+            "mac": event.get("mac")}
+    threading.Thread(target=push_send, args=(data,), name="push", daemon=True).start()
+
+@app.route("/api/v1/push/register", methods=["POST"])
+def api_push_register():
+    data = _api_json()
+    try:
+        count = push_register(data.get("token"), data.get("name", ""))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "phones": count, "configured": push_configured()})
+
+@app.route("/api/v1/push/unregister", methods=["POST"])
+def api_push_unregister():
+    push_unregister(_api_json().get("token"))
+    return jsonify({"ok": True})
+
+@app.route("/api/v1/push/test", methods=["POST"])
+def api_push_test():
+    token = _api_json().get("token")
+    sent, errors = push_send({"type": "test", "title": "Test notification", "detail": "Notifications reach this phone.", "t": int(time.time())},
+                             tokens=[token] if token else None)
+    return jsonify({"ok": sent > 0, "sent": sent, "error": "; ".join(errors) if errors and not sent else None})
 
 @app.route("/api/v1/widget")
 def api_widget():
