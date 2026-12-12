@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v13.9"
+VERSION = "v14.0"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -4371,6 +4371,10 @@ function copyIp(btn) {
                         <span><span style="display:inline-block;width:14px;height:3px;background:#ef4444;vertical-align:middle;"></span> Alert threshold</span>
                         <span id="snd_day_hover" style="margin-left:auto;font-variant-numeric:tabular-nums;"></span>
                     </div>
+                    <div class="health-label" style="margin-top:18px;">Who was loud today <span style="text-transform:none;font-weight:500;">(guessed from voice pitch, a rough guide)</span></div>
+                    <div id="vc_tiles" style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:8px;"></div>
+                    <div id="vc_week" style="margin-top:12px;font-size:12px;overflow-x:auto;"></div>
+                    <div id="vc_list" style="margin-top:10px;font-size:13px;max-height:220px;overflow-y:auto;"></div>
                 </div>
             </div>
         </section>
@@ -5886,6 +5890,34 @@ function copyIp(btn) {
             c.addEventListener('mouseleave', () => { _sndDayHover = null; document.getElementById('snd_day_hover').textContent = ''; drawSndDay(); });
             window.addEventListener('resize', () => { drawSndLive(); drawSndDay(); });
         })();
+        const VC = {man:['Father','man voice','#3b82f6'], woman:['Mother','woman voice','#ec4899'], child:['Children','son or daughter','#f59e0b'], other:['Other sounds','not a voice','#94a3b8']};
+        async function pollVoices(){
+            if(document.hidden) return;
+            try{
+                const r = await fetch('/api/voices', {cache:'no-store', credentials:'same-origin'}); if(!r.ok) return;
+                const d = await r.json(); if(!d.ok) return;
+                document.getElementById('vc_tiles').innerHTML = Object.keys(VC).map(g =>
+                    '<div style="border:1px solid var(--border);border-radius:12px;padding:10px 12px;border-top:3px solid '+VC[g][2]+';">'
+                    + '<div style="font-size:12px;color:var(--text-muted);">'+VC[g][0]+' <span style="opacity:.7">('+VC[g][1]+')</span></div>'
+                    + '<div style="font-size:26px;font-weight:800;font-variant-numeric:tabular-nums;">'+(d.today[g]||0)+'</div>'
+                    + '<div style="font-size:11px;color:var(--text-muted);">times today</div></div>').join('');
+                const days = d.days.slice(-7);
+                document.getElementById('vc_week').innerHTML = '<table style="border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;"><tr><th style="text-align:left;padding:3px 6px;color:var(--text-muted);font-weight:600;">Last 7 days</th>'
+                    + days.map(x => '<th style="padding:3px 6px;color:var(--text-muted);font-weight:600;">'+new Date(x.day+'T00:00').toLocaleDateString(undefined,{weekday:'short',day:'numeric'})+'</th>').join('') + '</tr>'
+                    + Object.keys(VC).map(g => '<tr><td style="padding:3px 6px;"><span style="display:inline-block;width:8px;height:8px;border-radius:4px;background:'+VC[g][2]+';margin-right:6px;"></span>'+VC[g][0]+'</td>'
+                        + days.map(x => '<td style="text-align:center;padding:3px 6px;">'+(x.counts[g]||0)+'</td>').join('') + '</tr>').join('') + '</table>';
+                const ev = d.events || [];
+                document.getElementById('vc_list').innerHTML = ev.length ? ev.map(e => {
+                    const t = new Date(e.t*1000), hh = String(t.getHours()).padStart(2,'0')+':'+String(t.getMinutes()).padStart(2,'0');
+                    const v = VC[e.group] || VC.other;
+                    return '<div style="display:flex;gap:10px;padding:5px 0;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums;">'
+                        + '<span style="width:44px;color:var(--text-muted);">'+hh+'</span>'
+                        + '<span style="width:110px;font-weight:700;color:'+v[2]+';">'+v[0]+'</span>'
+                        + '<span>'+e.db+' dB · '+e.secs+' s'+(e.pitch ? ' · '+e.pitch+' Hz' : '')+'</span></div>';
+                }).join('') : '<div style="color:var(--text-muted);">Nothing above the threshold yet today.</div>';
+            }catch(e){}
+        }
+        setInterval(pollVoices, 30000); pollVoices();
         setInterval(() => pollSound(false), 1000);
         setInterval(() => pollSound(true), 30000);
         pollSound(true);
@@ -7299,7 +7331,8 @@ SOUND_FILE = "/home/saif/.dashboard_sound.json"
 SOUND_HISTORY_FILE = "/home/saif/.dashboard_sound_history.json"
 SOUND_DEVICE = os.environ.get("SOUND_DEVICE", "plughw:0,0")
 SOUND_RATE = 16000
-SOUND_DEFAULTS = {"enabled": True, "threshold": -35, "duration": 3, "cooldown_min": 10, "boost": 1}
+SOUND_DEFAULTS = {"enabled": True, "threshold": -35, "duration": 3, "cooldown_min": 10, "boost": 1,
+                  "voices": True, "man_max": 200, "woman_max": 330}
 _SOUND = {"level": None, "peak": None, "live": [], "minutes": [], "error": "", "running": False,
           "over": 0, "last_alert": 0, "minute": None, "restart": False}
 _SOUND_LOCK = threading.Lock()
@@ -7315,6 +7348,8 @@ def sound_settings():
     out["duration"] = max(1, min(30, int(out["duration"])))
     out["cooldown_min"] = max(1, min(240, int(out["cooldown_min"])))
     out["boost"] = max(0, min(3, int(out["boost"])))
+    out["man_max"] = max(100, min(400, int(out["man_max"])))
+    out["woman_max"] = max(out["man_max"] + 10, min(600, int(out["woman_max"])))
     return out
 
 def save_sound_settings(data):
@@ -7336,10 +7371,141 @@ def _sound_apply_boost(steps):
     except (OSError, subprocess.SubprocessError):
         pass
 
-def _sound_second(rms_db, peak_db):
+# --- Who was loud: each loud stretch is sorted by voice pitch into man
+#     (father), woman (mother) or child. No enrolment and no stored audio:
+#     the samples of a loud stretch live in memory until its pitch is
+#     worked out, then only [time, seconds, loudest dB, pitch Hz, group]
+#     is kept. Pitch overlaps when people shout, so the limits are editable. ---
+VOICE_FILE = "/home/saif/.dashboard_voices.json"
+VOICE_GROUPS = ("man", "woman", "child", "other")
+_VOICE = {"buf": [], "loudest": -99.0, "start": 0, "quiet": 0, "secs": 0}
+_VOICE_LOCK = threading.Lock()
+_VOICE_RATE = 4000  # samples are averaged 4:1 before the pitch search
+
+def voice_pitch(samples, rate=_VOICE_RATE):
+    """Median pitch (Hz) of the voiced frames and the voiced share, from
+    normalised autocorrelation over 40 ms frames; (None, 0) if unvoiced."""
+    import math
+    n = int(rate * 0.04)
+    lo, hi = int(rate / 600), int(rate / 70)
+    energies = []
+    frames = []
+    for i in range(0, len(samples) - n - hi, n):
+        f = samples[i:i + n + hi]
+        e = sum(x * x for x in f[:n])
+        frames.append(f); energies.append(e)
+    if not frames:
+        return None, 0.0
+    top = max(energies) or 1
+    pitches, considered = [], 0
+    for f, e in zip(frames, energies):
+        if e < top * 0.1:  # only the loud part of the stretch
+            continue
+        considered += 1
+        mean = sum(f) / len(f)
+        f = [x - mean for x in f]
+        e0 = sum(x * x for x in f[:n]) or 1
+        best = []
+        for lag in range(lo, hi + 1):
+            num = 0.0; e1 = 0.0
+            for j in range(n):
+                y = f[j + lag]
+                num += f[j] * y; e1 += y * y
+            best.append(num / math.sqrt(e0 * (e1 or 1)))
+        peak = max(best)
+        if peak < 0.55:
+            continue
+        # The first lag close to the best one avoids picking an octave too low.
+        k = next(i for i, v in enumerate(best) if v >= peak * 0.9)
+        while k + 1 < len(best) and best[k + 1] > best[k]:
+            k += 1
+        shift = 0.0
+        if 0 < k < len(best) - 1:
+            a, b, c = best[k - 1], best[k], best[k + 1]
+            d = a - 2 * b + c
+            shift = 0.5 * (a - c) / d if d else 0.0
+        pitches.append(rate / (lo + k + shift))
+    if not considered:
+        return None, 0.0
+    share = len(pitches) / considered
+    if not pitches:
+        return None, share
+    pitches.sort()
+    return pitches[len(pitches) // 2], share
+
+def voice_group(pitch, share, st):
+    if pitch is None or share < 0.25:
+        return "other"
+    if pitch <= st["man_max"]:
+        return "man"
+    if pitch <= st["woman_max"]:
+        return "woman"
+    return "child"
+
+def _voice_finish(samples, start, secs, loudest):
+    try:
+        pitch, share = voice_pitch(samples)
+        group = voice_group(pitch, share, sound_settings())
+        rec = [int(start), int(secs), round(loudest, 1), round(pitch) if pitch else None, group, round(share, 2)]
+        with _VOICE_LOCK:
+            data = _load_json(VOICE_FILE, [])
+            data = [x for x in data if isinstance(x, list) and x and x[0] >= time.time() - 30 * 86400]
+            data.append(rec)
+            _save_json(VOICE_FILE, data)
+    except Exception as exc:  # never let analysis stop the microphone
+        print("voice analysis failed:", exc, flush=True)
+
+def _voice_feed(rms_db, samples, st):
+    v = _VOICE
+    if st["voices"] and rms_db >= st["threshold"]:
+        if not v["buf"]:
+            v.update(start=time.time(), loudest=-99.0, secs=0)
+        if len(v["buf"]) < _VOICE_RATE * 10:  # 10 s is plenty for a pitch
+            v["buf"].extend(sum(samples[i:i + 4]) / 4 for i in range(0, len(samples) - 3, 4))
+        v["loudest"] = max(v["loudest"], rms_db)
+        v["secs"] += 1
+        v["quiet"] = 0
+    elif v["buf"]:
+        v["quiet"] += 1
+        if v["quiet"] >= 2:  # a 2-second pause ends the stretch
+            buf, v["buf"] = v["buf"], []
+            threading.Thread(target=_voice_finish, args=(buf, v["start"], v["secs"], v["loudest"]),
+                             name="voice", daemon=True).start()
+
+def voices_payload(days=7):
+    import datetime as _dt
+    data = _load_json(VOICE_FILE, [])
+    data = [x for x in data if isinstance(x, list) and len(x) >= 5]
+    today0 = _dt.datetime.combine(_dt.date.today(), _dt.time()).timestamp()
+    per_day = []
+    for d in range(days - 1, -1, -1):
+        a = today0 - d * 86400
+        b = a + 86400
+        counts = {g: 0 for g in VOICE_GROUPS}
+        for x in data:
+            if a <= x[0] < b and x[4] in counts:
+                counts[x[4]] += 1
+        per_day.append({"day": _dt.date.fromtimestamp(a).isoformat(), "counts": counts})
+    today = [x for x in data if x[0] >= today0]
+    return {"ok": True, "today": per_day[-1]["counts"], "days": per_day,
+            "events": [{"t": x[0], "secs": x[1], "db": x[2], "pitch": x[3], "group": x[4]} for x in reversed(today)][:200]}
+
+@app.route("/api/v1/voices")
+def api_voices():
+    return jsonify(voices_payload())
+
+@app.route("/api/voices")
+def voices_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    return jsonify(voices_payload())
+
+def _sound_second(rms_db, peak_db, samples=None):
     now = time.time()
     st = sound_settings()
     alert = None
+    if samples is not None:
+        _voice_feed(rms_db, samples, st)
     with _SOUND_LOCK:
         _SOUND["level"], _SOUND["peak"] = rms_db, peak_db
         _SOUND["live"].append([int(now), rms_db])
@@ -7403,7 +7569,7 @@ def sound_loop():
                 a = array.array("h", chunk)
                 rms = math.sqrt(sum(x * x for x in a) / len(a)) or 1e-9
                 peak = max(abs(min(a)), abs(max(a))) or 1
-                _sound_second(round(20 * math.log10(rms / 32768), 1), round(20 * math.log10(peak / 32768), 1))
+                _sound_second(round(20 * math.log10(rms / 32768), 1), round(20 * math.log10(peak / 32768), 1), a)
                 del a, chunk
                 if time.time() - saved_at > 600:
                     _save_json(SOUND_HISTORY_FILE, _SOUND["minutes"])
