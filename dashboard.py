@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v14.0"
+VERSION = "v14.2"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -4371,8 +4371,9 @@ function copyIp(btn) {
                         <span><span style="display:inline-block;width:14px;height:3px;background:#ef4444;vertical-align:middle;"></span> Alert threshold</span>
                         <span id="snd_day_hover" style="margin-left:auto;font-variant-numeric:tabular-nums;"></span>
                     </div>
-                    <div class="health-label" style="margin-top:18px;">Who was loud today <span style="text-transform:none;font-weight:500;">(guessed from voice pitch, a rough guide)</span></div>
+                    <div class="health-label" style="margin-top:18px;">Who was loud today <span style="text-transform:none;font-weight:500;">(voice pitch and a local AI sound model, a rough guide)</span></div>
                     <div id="vc_tiles" style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:8px;"></div>
+                    <div id="vc_sounds" style="margin-top:10px;font-size:13px;color:var(--text-muted);"></div>
                     <div id="vc_week" style="margin-top:12px;font-size:12px;overflow-x:auto;"></div>
                     <div id="vc_list" style="margin-top:10px;font-size:13px;max-height:220px;overflow-y:auto;"></div>
                 </div>
@@ -5901,6 +5902,9 @@ function copyIp(btn) {
                     + '<div style="font-size:12px;color:var(--text-muted);">'+VC[g][0]+' <span style="opacity:.7">('+VC[g][1]+')</span></div>'
                     + '<div style="font-size:26px;font-weight:800;font-variant-numeric:tabular-nums;">'+(d.today[g]||0)+'</div>'
                     + '<div style="font-size:11px;color:var(--text-muted);">times today</div></div>').join('');
+                const snd = Object.entries(d.sounds || {}).sort((a,b) => b[1]-a[1]);
+                document.getElementById('vc_sounds').innerHTML = snd.length ? 'Other sounds today: ' + snd.map(x => '<b>'+x[0]+'</b> '+x[1]).join(' · ')
+                    + (d.ai ? '' : ' <span style="opacity:.7">(sound naming model not installed)</span>') : '';
                 const days = d.days.slice(-7);
                 document.getElementById('vc_week').innerHTML = '<table style="border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;"><tr><th style="text-align:left;padding:3px 6px;color:var(--text-muted);font-weight:600;">Last 7 days</th>'
                     + days.map(x => '<th style="padding:3px 6px;color:var(--text-muted);font-weight:600;">'+new Date(x.day+'T00:00').toLocaleDateString(undefined,{weekday:'short',day:'numeric'})+'</th>').join('') + '</tr>'
@@ -5910,9 +5914,10 @@ function copyIp(btn) {
                 document.getElementById('vc_list').innerHTML = ev.length ? ev.map(e => {
                     const t = new Date(e.t*1000), hh = String(t.getHours()).padStart(2,'0')+':'+String(t.getMinutes()).padStart(2,'0');
                     const v = VC[e.group] || VC.other;
+                    const name = e.group === 'other' && e.label ? e.label : v[0];
                     return '<div style="display:flex;gap:10px;padding:5px 0;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums;">'
                         + '<span style="width:44px;color:var(--text-muted);">'+hh+'</span>'
-                        + '<span style="width:110px;font-weight:700;color:'+v[2]+';">'+v[0]+'</span>'
+                        + '<span style="width:150px;font-weight:700;color:'+v[2]+';">'+name+'</span>'
                         + '<span>'+e.db+' dB · '+e.secs+' s'+(e.pitch ? ' · '+e.pitch+' Hz' : '')+'</span></div>';
                 }).join('') : '<div style="color:var(--text-muted);">Nothing above the threshold yet today.</div>';
             }catch(e){}
@@ -7378,7 +7383,7 @@ def _sound_apply_boost(steps):
 #     is kept. Pitch overlaps when people shout, so the limits are editable. ---
 VOICE_FILE = "/home/saif/.dashboard_voices.json"
 VOICE_GROUPS = ("man", "woman", "child", "other")
-_VOICE = {"buf": [], "loudest": -99.0, "start": 0, "quiet": 0, "secs": 0}
+_VOICE = {"buf": bytearray(), "loudest": -99.0, "start": 0, "quiet": 0, "secs": 0}
 _VOICE_LOCK = threading.Lock()
 _VOICE_RATE = 4000  # samples are averaged 4:1 before the pitch search
 
@@ -7406,25 +7411,33 @@ def voice_pitch(samples, rate=_VOICE_RATE):
         f = [x - mean for x in f]
         e0 = sum(x * x for x in f[:n]) or 1
         best = []
-        for lag in range(lo, hi + 1):
+        for lag in range(1, hi + 1):  # best[i] is lag i + 1
             num = 0.0; e1 = 0.0
             for j in range(n):
                 y = f[j + lag]
                 num += f[j] * y; e1 += y * y
             best.append(num / math.sqrt(e0 * (e1 or 1)))
-        peak = max(best)
+        # A voice repeats: its autocorrelation dips, then rises to a peak at
+        # the pitch period. Smooth sounds (thuds, rumble, fan) only fall
+        # from lag 0, so their "best" sits at the shortest lag (667 Hz);
+        # those have no real peak and are not voiced.
+        dip = next((i for i in range(1, len(best) - 1) if best[i] <= best[i - 1] and best[i] <= best[i + 1]), None)
+        if dip is None:
+            continue
+        peaks = [i for i in range(max(dip + 1, lo - 1), len(best) - 1) if best[i] >= best[i - 1] and best[i] >= best[i + 1]]
+        if not peaks:
+            continue
+        peak = max(best[i] for i in peaks)
         if peak < 0.55:
             continue
-        # The first lag close to the best one avoids picking an octave too low.
-        k = next(i for i, v in enumerate(best) if v >= peak * 0.9)
-        while k + 1 < len(best) and best[k + 1] > best[k]:
-            k += 1
+        # The first peak close to the best one avoids picking an octave too low.
+        k = next(i for i in peaks if best[i] >= peak * 0.9)
         shift = 0.0
         if 0 < k < len(best) - 1:
             a, b, c = best[k - 1], best[k], best[k + 1]
             d = a - 2 * b + c
             shift = 0.5 * (a - c) / d if d else 0.0
-        pitches.append(rate / (lo + k + shift))
+        pitches.append(rate / (k + 1 + shift))
     if not considered:
         return None, 0.0
     share = len(pitches) / considered
@@ -7442,11 +7455,110 @@ def voice_group(pitch, share, st):
         return "woman"
     return "child"
 
-def _voice_finish(samples, start, secs, loudest):
+# --- Naming the sound: a local AI model (YAMNet, 521 sound classes) runs in
+#     its own virtualenv in SOUND_AI_DIR; without it, voices are still sorted
+#     by pitch and the rest stays "other". Nothing leaves this machine. ---
+SOUND_AI_DIR = os.environ.get("SOUND_AI_DIR", "/home/saif/sound-ai")
+SOUND_AI_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sound_ai.py")
+# key, English label (the app translates it), AudioSet classes
+SOUND_KINDS = [
+    ("fire_alarm", "Fire alarm", {"Smoke detector, smoke alarm", "Fire alarm"}),
+    ("alarm", "Alarm or siren", {"Alarm", "Siren", "Civil defense siren", "Buzzer", "Alarm clock", "Car alarm",
+                                 "Police car (siren)", "Ambulance (siren)", "Fire engine, fire truck (siren)",
+                                 "Emergency vehicle"}),
+    ("phone", "Phone ringing", {"Telephone", "Telephone bell ringing", "Ringtone", "Telephone dialing, DTMF",
+                                "Dial tone", "Busy signal"}),
+    ("doorbell", "Doorbell", {"Doorbell", "Ding-dong"}),
+    ("door", "Door", {"Door", "Slam", "Sliding door", "Knock", "Cupboard open or close", "Drawer open or close"}),
+    ("glass", "Glass breaking", {"Glass", "Shatter", "Chink, clink"}),
+    ("crying", "Crying", {"Baby cry, infant cry", "Crying, sobbing", "Whimper", "Wail, moan"}),
+    ("dog", "Dog", {"Dog", "Bark", "Yip", "Howl", "Bow-wow", "Growling"}),
+    ("cat", "Cat", {"Cat", "Meow", "Purr", "Hiss", "Caterwaul"}),
+    ("tv", "TV or radio", {"Television", "Radio"}),
+    ("music", "Music", {"Music", "Musical instrument", "Pop music", "Song", "Background music", "Theme music"}),
+    ("kitchen", "Kitchen", {"Dishes, pots, and pans", "Cutlery, silverware", "Microwave oven", "Blender",
+                            "Frying (food)", "Water tap, faucet", "Sink (filling or washing)", "Boiling"}),
+    ("vehicle", "Car or horn", {"Vehicle horn, car horn, honking", "Car", "Motorcycle", "Truck", "Vehicle"}),
+    ("thud", "Bang or thud", {"Thump, thud", "Bang", "Smash, crash", "Slap, smack", "Clatter", "Breaking",
+                              "Bouncing", "Basketball bounce"}),
+]
+VOICE_CLASSES = {"Speech", "Child speech, kid speaking", "Conversation", "Narration, monologue", "Babbling",
+                 "Shout", "Bellow", "Whoop", "Yell", "Children shouting", "Screaming", "Whispering",
+                 "Laughter", "Baby laughter", "Giggle", "Snicker", "Belly laugh", "Chuckle, chortle",
+                 "Male speech, man speaking", "Female speech, woman speaking", "Singing", "Child singing",
+                 "Male singing", "Female singing", "Chant", "Groan", "Grunt"}
+GROUP_LABELS = {"man": "Father", "woman": "Mother", "child": "Children"}
+
+def sound_ai(raw):
+    """YAMNet scores for raw 16 kHz int16 bytes, or None if unavailable."""
+    py = os.path.join(SOUND_AI_DIR, "venv", "bin", "python")
+    model = os.path.join(SOUND_AI_DIR, "yamnet.tflite")
+    names = os.path.join(SOUND_AI_DIR, "yamnet_class_map.csv")
+    if not (os.path.exists(py) and os.path.exists(model) and os.path.exists(SOUND_AI_SCRIPT)):
+        return None
     try:
-        pitch, share = voice_pitch(samples)
-        group = voice_group(pitch, share, sound_settings())
-        rec = [int(start), int(secs), round(loudest, 1), round(pitch) if pitch else None, group, round(share, 2)]
+        r = subprocess.run(["nice", "-n", "10", py, "-I", SOUND_AI_SCRIPT, model, names], input=raw,
+                           capture_output=True, timeout=60)
+        if r.returncode != 0:
+            print("sound AI failed:", r.stderr.decode("utf-8", "replace")[-300:], flush=True)
+            return None
+        return json.loads(r.stdout.decode("utf-8").strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+        print("sound AI failed:", exc, flush=True)
+        return None
+
+def classify_sound(raw, st):
+    """Who or what made a loud stretch: dict with group (man/woman/child/
+    other), pitch, share, sound (kind key or ''), label (English) and score."""
+    import array
+    a = array.array("h", raw)
+    samples = [sum(a[i:i + 4]) / 4 for i in range(0, len(a) - 3, 4)]
+    pitch, share = voice_pitch(samples)
+    group = voice_group(pitch, share, st)
+    out = {"group": group, "pitch": round(pitch) if pitch else None, "share": round(share, 2),
+           "sound": "", "label": "", "score": None}
+    ai = sound_ai(raw)
+    if not ai:
+        return out
+    mean = {n: s for n, s in ai.get("top", [])}
+    peak = ai.get("max", {})
+    score = lambda classes, src: max([src.get(c, 0.0) for c in classes] or [0.0])
+    fire = score(SOUND_KINDS[0][2], peak)
+    if fire >= 0.15:  # safety first: any clear smoke-alarm window wins
+        out.update(group="other", sound="fire_alarm", label="Fire alarm", score=round(fire, 2))
+        return out
+    kinds = [(score(classes, mean), key, label) for key, label, classes in SOUND_KINDS]
+    best = max(kinds)
+    voice = score(VOICE_CLASSES, mean)
+    if voice >= best[0] and voice >= 0.1:
+        if group == "other":  # no clear pitch: use the model's own guess
+            male = score({"Male speech, man speaking", "Male singing"}, mean)
+            female = score({"Female speech, woman speaking", "Female singing"}, mean)
+            child = score({"Child speech, kid speaking", "Children shouting", "Child singing", "Baby laughter"}, mean)
+            g = max((male, "man"), (female, "woman"), (child, "child"))
+            if g[0] >= 0.05:
+                group = g[1]
+        out.update(group=group, sound="voice" if group == "other" else "",
+                   label=GROUP_LABELS.get(group, "Voice"), score=round(voice, 2))
+        return out
+    if best[0] >= 0.1:
+        g = "child" if best[1] == "crying" and mean.get("Baby cry, infant cry", 0) >= best[0] * 0.8 else "other"
+        out.update(group=g, sound=best[1], label=best[2], score=round(best[0], 2))
+        return out
+    top = ai.get("top", [["", 0]])[0]
+    out.update(group="other", sound="unknown", label=top[0] or "Unknown sound", score=round(top[1], 2))
+    return out
+
+def _voice_finish(raw, start, secs, loudest):
+    try:
+        c = classify_sound(raw, sound_settings())
+        rec = [int(start), int(secs), round(loudest, 1), c["pitch"], c["group"], c["share"],
+               c["sound"], c["label"], c["score"]]
+        # A fire alarm is never held back by the wait between alerts.
+        if c["sound"] == "fire_alarm" and time.time() - _SOUND.get("last_fire", 0) > 120:
+            _SOUND["last_fire"] = time.time()
+            log_event("sound", f"Fire alarm sound · {loudest:.0f} dB", "Heard by the server microphone",
+                      level="critical", db=round(loudest, 1), who="other", sound="fire_alarm")
         with _VOICE_LOCK:
             data = _load_json(VOICE_FILE, [])
             data = [x for x in data if isinstance(x, list) and x and x[0] >= time.time() - 30 * 86400]
@@ -7460,17 +7572,38 @@ def _voice_feed(rms_db, samples, st):
     if st["voices"] and rms_db >= st["threshold"]:
         if not v["buf"]:
             v.update(start=time.time(), loudest=-99.0, secs=0)
-        if len(v["buf"]) < _VOICE_RATE * 10:  # 10 s is plenty for a pitch
-            v["buf"].extend(sum(samples[i:i + 4]) / 4 for i in range(0, len(samples) - 3, 4))
+        if len(v["buf"]) < SOUND_RATE * 2 * 10:  # 10 s is plenty
+            v["buf"].extend(samples.tobytes())
         v["loudest"] = max(v["loudest"], rms_db)
         v["secs"] += 1
         v["quiet"] = 0
     elif v["buf"]:
         v["quiet"] += 1
         if v["quiet"] >= 2:  # a 2-second pause ends the stretch
-            buf, v["buf"] = v["buf"], []
+            buf, v["buf"] = bytes(v["buf"]), bytearray()
             threading.Thread(target=_voice_finish, args=(buf, v["start"], v["secs"], v["loudest"]),
                              name="voice", daemon=True).start()
+
+def _sound_alert(raw, loudest, secs, threshold):
+    """Push a loud-sound alert that says who or what it was."""
+    c = {"group": "other", "label": "", "sound": "", "pitch": None}
+    try:
+        if raw:
+            c = classify_sound(raw, sound_settings())
+    except Exception as exc:
+        print("alert analysis failed:", exc, flush=True)
+    detail = f"Threshold {threshold} dB" + (f" · {c['pitch']} Hz" if c.get("pitch") else "")
+    extra = {"db": round(loudest, 1), "who": c["group"], "sound": c.get("sound", "")}
+    if c.get("sound") == "fire_alarm":
+        _SOUND["last_fire"] = time.time()
+        log_event("sound", f"Fire alarm sound · {loudest:.0f} dB", detail, level="critical", **extra)
+    elif c["group"] in GROUP_LABELS:
+        log_event("sound", f"Loud voice: {GROUP_LABELS[c['group']]} · {loudest:.0f} dB for {secs} s", detail,
+                  level="warn", **extra)
+    elif c.get("label"):
+        log_event("sound", f"Loud sound: {c['label']} · {loudest:.0f} dB for {secs} s", detail, level="warn", **extra)
+    else:
+        log_event("sound", f"Loud sound: {loudest:.0f} dB for {secs} s", detail, level="warn", **extra)
 
 def voices_payload(days=7):
     import datetime as _dt
@@ -7487,8 +7620,16 @@ def voices_payload(days=7):
                 counts[x[4]] += 1
         per_day.append({"day": _dt.date.fromtimestamp(a).isoformat(), "counts": counts})
     today = [x for x in data if x[0] >= today0]
-    return {"ok": True, "today": per_day[-1]["counts"], "days": per_day,
-            "events": [{"t": x[0], "secs": x[1], "db": x[2], "pitch": x[3], "group": x[4]} for x in reversed(today)][:200]}
+    sounds = {}
+    for x in today:
+        if x[4] == "other":
+            label = (x[7] if len(x) > 7 and x[7] else "Unknown sound")
+            sounds[label] = sounds.get(label, 0) + 1
+    return {"ok": True, "today": per_day[-1]["counts"], "days": per_day, "sounds": sounds,
+            "ai": os.path.exists(os.path.join(SOUND_AI_DIR, "yamnet.tflite")),
+            "events": [{"t": x[0], "secs": x[1], "db": x[2], "pitch": x[3], "group": x[4],
+                        "sound": x[6] if len(x) > 6 else "", "label": x[7] if len(x) > 7 else "",
+                        "score": x[8] if len(x) > 8 else None} for x in reversed(today)][:200]}
 
 @app.route("/api/v1/voices")
 def api_voices():
@@ -7531,8 +7672,8 @@ def _sound_second(rms_db, peak_db, samples=None):
             alert = (loudest, _SOUND["over"], st["threshold"])
             _SOUND["over"] = 0
     if alert:
-        log_event("sound", f"Loud sound: {alert[0]:.0f} dB for {alert[1]} s",
-                  f"Threshold {alert[2]} dB", level="warn", db=round(alert[0], 1))
+        raw = bytes(_VOICE["buf"][-SOUND_RATE * 2 * 6:])  # the stretch so far, up to 6 s
+        threading.Thread(target=_sound_alert, args=(raw, *alert), name="sound-alert", daemon=True).start()
 
 def sound_loop():
     import array, math
