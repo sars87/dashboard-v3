@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v14.2"
+VERSION = "v14.3"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -892,6 +892,7 @@ NOTIFY_CATEGORIES = [   # key, event kinds, label, on by default
     ("fiber", {"fiber", "internet"}, "Fiber and internet", True),
     ("system", {"disk", "temperature", "server", "router"}, "Disk, temperature and reboots", True),
     ("sound", {"sound"}, "Loud sound at home (server microphone)", True),
+    ("power", {"power"}, "Power source changes (national grid or generator)", True),
 ]
 NOTIFY_FLAGS = [        # key, label, default
     ("manual", "Also notify for changes made by hand from the dashboard or app", False),
@@ -1351,7 +1352,8 @@ def widget_payload():
             "pihole": svc("pihole-FTL") == "active",
             "rx_dbm": f.get("rx_dbm"), "rx_level": f.get("rx_level"), "fiber_online": f.get("online"),
             "today_down": usage["today"]["down"], "today_up": usage["today"]["up"],
-            "devices_online": online, "last_event_id": rows[-1].get("id", 0) if rows else 0}
+            "devices_online": online, "last_event_id": rows[-1].get("id", 0) if rows else 0,
+            "power": {k: v for k, v in power_payload().items() if k in ("source", "label", "changed_at", "ac", "on_battery_since", "battery")}}
 
 # --- Server IP addresses (IPv4 and IPv6) ---
 # Interface name prefix -> what the address is for. Docker bridges are left out.
@@ -4346,6 +4348,24 @@ function copyIp(btn) {
             </div>
         </section>
 
+        <!-- Power source: national grid or generator -->
+        <section class="section" id="power_section">
+            <div class="health-grid" style="grid-template-columns:1fr;">
+                <div class="health-card" style="--bar-color:#f59e0b;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+                    <div style="font-size:30px;" id="pw_icon">&#9889;</div>
+                    <div style="flex:1;min-width:180px;">
+                        <div class="health-label">Power source</div>
+                        <div class="health-value" id="pw_src">&#8226;&#8226;&#8226;</div>
+                        <div id="pw_since" style="font-size:12px;color:var(--text-muted);"></div>
+                    </div>
+                    <div style="display:flex;gap:8px;">
+                        <button type="button" class="btn" onclick="setPower('national')" id="pw_b_national" style="padding:8px 14px;border-radius:10px;border:1px solid var(--border);background:transparent;cursor:pointer;font-weight:700;">National grid</button>
+                        <button type="button" class="btn" onclick="setPower('generator')" id="pw_b_generator" style="padding:8px 14px;border-radius:10px;border:1px solid var(--border);background:transparent;cursor:pointer;font-weight:700;">Generator</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
         <!-- Sound level: the server microphone, level only, no audio -->
         <section class="section" id="sound_section">
             <div class="section-header">
@@ -5923,6 +5943,37 @@ function copyIp(btn) {
             }catch(e){}
         }
         setInterval(pollVoices, 30000); pollVoices();
+        function pwTime(ts){
+            const t = new Date(ts*1000), now = new Date();
+            const hm = t.toLocaleTimeString('en-US', {hour:'numeric', minute:'2-digit'});
+            if (t.toDateString() === now.toDateString()) return hm;
+            const y = new Date(now); y.setDate(now.getDate()-1);
+            return (t.toDateString() === y.toDateString() ? 'yesterday ' : t.toLocaleDateString('en-GB',{day:'numeric',month:'short'}) + ' ') + hm;
+        }
+        function pwApply(d){
+            if(!d || !d.ok) return;
+            document.getElementById('pw_src').textContent = d.label;
+            document.getElementById('pw_icon').innerHTML = d.source === 'national' ? '&#127970;' : '&#9981;';
+            let since = 'Since ' + pwTime(d.changed_at);
+            if (d.ac === false) since += ' · laptop on battery' + (d.battery != null ? ' (' + d.battery + '%)' : '');
+            document.getElementById('pw_since').textContent = since;
+            ['national','generator'].forEach(k => {
+                const b = document.getElementById('pw_b_'+k);
+                b.style.background = d.source === k ? '#f59e0b' : 'transparent';
+                b.style.color = d.source === k ? '#fff' : '';
+            });
+        }
+        async function pollPower(){
+            if(document.hidden) return;
+            try{ const r = await fetch('/api/power', {cache:'no-store', credentials:'same-origin'}); if(r.ok) pwApply(await r.json()); }catch(e){}
+        }
+        async function setPower(src){
+            try{
+                const r = await fetch('/api/power', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body: JSON.stringify({source: src})});
+                if(r.ok) pwApply(await r.json());
+            }catch(e){}
+        }
+        setInterval(pollPower, 5000); pollPower();
         setInterval(() => pollSound(false), 1000);
         setInterval(() => pollSound(true), 30000);
         pollSound(true);
@@ -7762,6 +7813,102 @@ def api_sound_settings():
         log_event("sound_settings", "Sound alert settings changed", changes, auto=False)
     return jsonify(sound_payload())
 
+# --- Power source (national grid or generator). Switching between them
+#     cuts the mains for a moment, so the laptop charger drops: each drop
+#     flips the source. Flickers within POWER_DEBOUNCE seconds count once,
+#     and the source can be corrected by hand if a flip was missed. ---
+POWER_FILE = "/home/saif/.dashboard_power.json"
+POWER_SOURCES = {"national": "National grid", "generator": "Generator"}
+POWER_DEBOUNCE = 20
+_POWER = {"ac": None, "since": 0}
+_POWER_LOCK = threading.Lock()
+
+def _ac_online():
+    import glob
+    for path in glob.glob("/sys/class/power_supply/*/online"):
+        try:
+            if open(os.path.join(os.path.dirname(path), "type")).read().strip() == "Mains":
+                return open(path).read().strip() == "1"
+        except OSError:
+            continue
+    return None
+
+def _battery():
+    import glob
+    for d in glob.glob("/sys/class/power_supply/BAT*"):
+        try:
+            return int(open(os.path.join(d, "capacity")).read().strip())
+        except (OSError, ValueError):
+            continue
+    return None
+
+def power_state():
+    st = _load_json(POWER_FILE, {})
+    st = st if isinstance(st, dict) else {}
+    if st.get("source") not in POWER_SOURCES or "changed_at" not in st:
+        # First run: start from the generator (as it was when this was set
+        # up) and save it, so "since" stays put until a real change.
+        st = {"source": st.get("source") if st.get("source") in POWER_SOURCES else "generator",
+              "changed_at": int(time.time()), "history": st.get("history") or []}
+        _save_json(POWER_FILE, st)
+    st.setdefault("history", [])
+    return st
+
+def set_power_source(source, how):
+    with _POWER_LOCK:
+        st = power_state()
+        st["source"] = source
+        st["changed_at"] = int(time.time())
+        st["history"] = (st["history"] + [[st["changed_at"], source, how]])[-200:]
+        _save_json(POWER_FILE, st)
+    return st
+
+def power_loop():
+    last_flip = 0.0
+    _POWER["ac"] = _ac_online()
+    _POWER["since"] = time.time()
+    while True:
+        time.sleep(1)
+        ac = _ac_online()
+        if ac is None or ac == _POWER["ac"]:
+            continue
+        _POWER["ac"], _POWER["since"] = ac, time.time()
+        if ac:
+            continue
+        if time.time() - last_flip < POWER_DEBOUNCE:  # one switch-over can blink more than once
+            continue
+        last_flip = time.time()
+        new = "national" if power_state()["source"] == "generator" else "generator"
+        set_power_source(new, "auto")
+        log_event("power", f"Power source: {POWER_SOURCES[new]}", "The laptop charger lost power for the switch-over",
+                  level="info", source=new)
+
+def power_payload():
+    st = power_state()
+    return {"ok": True, "source": st["source"], "label": POWER_SOURCES[st["source"]], "changed_at": st["changed_at"],
+            "ac": _POWER["ac"] if _POWER["ac"] is not None else _ac_online(),
+            "on_battery_since": int(_POWER["since"]) if _POWER["ac"] is False else None,
+            "battery": _battery(), "history": list(reversed(st["history"][-30:]))}
+
+def _power_set_from_request():
+    source = str(_api_json().get("source", ""))
+    if source not in POWER_SOURCES:
+        return jsonify({"ok": False, "error": "source must be national or generator"}), 400
+    if power_state()["source"] != source:
+        set_power_source(source, "manual")
+        log_event("power", f"Power source: {POWER_SOURCES[source]}", "Set by hand", level="info", source=source, auto=False)
+    return jsonify(power_payload())
+
+@app.route("/api/v1/power", methods=["GET", "POST"])
+def api_power():
+    return _power_set_from_request() if request.method == "POST" else jsonify(power_payload())
+
+@app.route("/api/power", methods=["GET", "POST"])
+def power_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    return _power_set_from_request() if request.method == "POST" else jsonify(power_payload())
+
 @app.route("/api/v1/widget")
 def api_widget():
     return jsonify(widget_payload())
@@ -7831,4 +7978,5 @@ if __name__ == "__main__":
     threading.Thread(target=schedule_loop, name="schedules", daemon=True).start()
     threading.Thread(target=event_watcher, name="event-watcher", daemon=True).start()
     threading.Thread(target=sound_loop, name="sound", daemon=True).start()
+    threading.Thread(target=power_loop, name="power", daemon=True).start()
     app.run(host="0.0.0.0", port=8088, threaded=True)
