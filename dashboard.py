@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v14.3"
+VERSION = "v14.4"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -893,6 +893,7 @@ NOTIFY_CATEGORIES = [   # key, event kinds, label, on by default
     ("system", {"disk", "temperature", "server", "router"}, "Disk, temperature and reboots", True),
     ("sound", {"sound"}, "Loud sound at home (server microphone)", True),
     ("power", {"power"}, "Power source changes (national grid or generator)", True),
+    ("summary", {"summary"}, "Daily summary at 10 PM", True),
 ]
 NOTIFY_FLAGS = [        # key, label, default
     ("manual", "Also notify for changes made by hand from the dashboard or app", False),
@@ -1353,7 +1354,7 @@ def widget_payload():
             "rx_dbm": f.get("rx_dbm"), "rx_level": f.get("rx_level"), "fiber_online": f.get("online"),
             "today_down": usage["today"]["down"], "today_up": usage["today"]["up"],
             "devices_online": online, "last_event_id": rows[-1].get("id", 0) if rows else 0,
-            "power": {k: v for k, v in power_payload().items() if k in ("source", "label", "changed_at", "ac", "on_battery_since", "battery")}}
+            "power": {k: v for k, v in power_payload().items() if k in ("source", "label", "changed_at", "ac", "on_battery_since", "battery", "suspect")}}
 
 # --- Server IP addresses (IPv4 and IPv6) ---
 # Interface name prefix -> what the address is for. Docker bridges are left out.
@@ -4362,6 +4363,15 @@ function copyIp(btn) {
                         <button type="button" class="btn" onclick="setPower('national')" id="pw_b_national" style="padding:8px 14px;border-radius:10px;border:1px solid var(--border);background:transparent;cursor:pointer;font-weight:700;">National grid</button>
                         <button type="button" class="btn" onclick="setPower('generator')" id="pw_b_generator" style="padding:8px 14px;border-radius:10px;border:1px solid var(--border);background:transparent;cursor:pointer;font-weight:700;">Generator</button>
                     </div>
+                    <div style="flex-basis:100%;border-top:1px solid var(--border);padding-top:12px;">
+                        <div id="pw_totals" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;"></div>
+                        <div class="health-label" style="margin:14px 0 6px;">Last 7 days, hour by hour</div>
+                        <div id="pw_days"></div>
+                        <div style="display:flex;gap:16px;font-size:12px;color:var(--text-muted);margin-top:8px;">
+                            <span><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:#10b981;vertical-align:-2px;"></span> National grid</span>
+                            <span><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:#f59e0b;vertical-align:-2px;"></span> Generator</span>
+                        </div>
+                    </div>
                 </div>
             </div>
         </section>
@@ -5866,8 +5876,8 @@ function copyIp(btn) {
             }
         }
         function sndApply(d){
-            if(d.settings) _sndThr = d.settings.threshold;
-            document.getElementById('snd_thr').textContent = _sndThr + ' dB';
+            if(d.settings) _sndThr = typeof d.threshold_now === 'number' ? d.threshold_now : d.settings.threshold;
+            document.getElementById('snd_thr').textContent = _sndThr + ' dB' + (d.night_now ? ' (night)' : '');
             const st = document.getElementById('snd_state'), now = document.getElementById('snd_now'), vs = document.getElementById('snd_vs');
             if(d.settings && !d.settings.enabled){ st.textContent = '(alerts off)'; now.textContent = 'Off'; vs.textContent = ''; return; }
             if(!d.running){ st.textContent = d.error ? '(microphone error: ' + d.error + ')' : '(starting microphone…)'; return; }
@@ -5956,6 +5966,7 @@ function copyIp(btn) {
             document.getElementById('pw_icon').innerHTML = d.source === 'national' ? '&#127970;' : '&#9981;';
             let since = 'Since ' + pwTime(d.changed_at);
             if (d.ac === false) since += ' · laptop on battery' + (d.battery != null ? ' (' + d.battery + '%)' : '');
+            if (d.suspect) since += ' · running for more than 5 hours, is it still the generator?';
             document.getElementById('pw_since').textContent = since;
             ['national','generator'].forEach(k => {
                 const b = document.getElementById('pw_b_'+k);
@@ -5967,10 +5978,31 @@ function copyIp(btn) {
             if(document.hidden) return;
             try{ const r = await fetch('/api/power', {cache:'no-store', credentials:'same-origin'}); if(r.ok) pwApply(await r.json()); }catch(e){}
         }
+        function pwDur(s){ const m = Math.round(s/60), h = Math.floor(m/60); return (h ? h + ' h ' : '') + (m % 60 || !h ? (m % 60) + ' min' : ''); }
+        async function pollPowerReport(){
+            if(document.hidden) return;
+            try{
+                const r = await fetch('/api/power/report', {cache:'no-store', credentials:'same-origin'}); if(!r.ok) return;
+                const d = await r.json(); if(!d.ok) return;
+                document.getElementById('pw_totals').innerHTML = [['Today','today'],['Last 7 days','week'],['This month','month']].map(x => {
+                    const t = d[x[1]];
+                    return '<div style="border:1px solid var(--border);border-radius:12px;padding:10px 12px;font-variant-numeric:tabular-nums;"><div style="font-size:12px;color:var(--text-muted);">'+x[0]+'</div>'
+                        + '<div style="font-size:13px;margin-top:4px;">National grid <b>'+pwDur(t.national)+'</b></div>'
+                        + '<div style="font-size:13px;">Generator <b>'+pwDur(t.generator)+'</b></div></div>'; }).join('');
+                document.getElementById('pw_days').innerHTML = d.days.slice(-7).reverse().map(x => {
+                    const name = new Date(x.day+'T00:00').toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'});
+                    const bars = x.parts.map(p => '<span title="'+(p.source==='national'?'National grid':'Generator')+' '+pwDur(p.to-p.from)+'" style="position:absolute;top:0;bottom:0;left:'+(p.from/864)+'%;width:'+((p.to-p.from)/864)+'%;background:'+(p.source==='national'?'#10b981':'#f59e0b')+';"></span>').join('');
+                    return '<div style="display:flex;align-items:center;gap:10px;font-size:12px;padding:3px 0;font-variant-numeric:tabular-nums;"><span style="width:78px;color:var(--text-muted);">'+name+'</span>'
+                        + '<span style="position:relative;flex:1;height:16px;border-radius:5px;overflow:hidden;background:rgba(128,128,128,0.15);">'+bars+'</span>'
+                        + '<span style="width:150px;text-align:right;">Generator <b>'+pwDur(x.generator)+'</b></span></div>';
+                }).join('') + '<div style="display:flex;gap:10px;font-size:11px;color:var(--text-muted);"><span style="width:78px;"></span><span style="flex:1;display:flex;justify-content:space-between;"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></span><span style="width:150px;"></span></div>';
+            }catch(e){}
+        }
+        setInterval(pollPowerReport, 60000); pollPowerReport();
         async function setPower(src){
             try{
                 const r = await fetch('/api/power', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body: JSON.stringify({source: src})});
-                if(r.ok) pwApply(await r.json());
+                if(r.ok){ pwApply(await r.json()); pollPowerReport(); }
             }catch(e){}
         }
         setInterval(pollPower, 5000); pollPower();
@@ -7355,7 +7387,7 @@ def push_event_async(event):
         return
     data = {"type": "event", "id": event.get("id"), "kind": event.get("kind"), "level": event.get("level"),
             "title": event.get("title"), "detail": event.get("detail", ""), "t": event.get("t"),
-            "mac": event.get("mac")}
+            "mac": event.get("mac"), "ask": "1" if event.get("ask") else None, "since": event.get("since")}
     threading.Thread(target=push_send, args=(data,), name="push", daemon=True).start()
 
 @app.route("/api/v1/push/register", methods=["POST"])
@@ -7388,7 +7420,8 @@ SOUND_HISTORY_FILE = "/home/saif/.dashboard_sound_history.json"
 SOUND_DEVICE = os.environ.get("SOUND_DEVICE", "plughw:0,0")
 SOUND_RATE = 16000
 SOUND_DEFAULTS = {"enabled": True, "threshold": -35, "duration": 3, "cooldown_min": 10, "boost": 1,
-                  "voices": True, "man_max": 200, "woman_max": 330}
+                  "voices": True, "man_max": 200, "woman_max": 330,
+                  "night": True, "night_threshold": -45, "night_from": 23, "night_to": 6}
 _SOUND = {"level": None, "peak": None, "live": [], "minutes": [], "error": "", "running": False,
           "over": 0, "last_alert": 0, "minute": None, "restart": False}
 _SOUND_LOCK = threading.Lock()
@@ -7406,7 +7439,17 @@ def sound_settings():
     out["boost"] = max(0, min(3, int(out["boost"])))
     out["man_max"] = max(100, min(400, int(out["man_max"])))
     out["woman_max"] = max(out["man_max"] + 10, min(600, int(out["woman_max"])))
+    out["night_threshold"] = max(-80, min(0, int(out["night_threshold"])))
+    out["night_from"] = int(out["night_from"]) % 24
+    out["night_to"] = int(out["night_to"]) % 24
     return out
+
+def sound_is_night(st, now=None):
+    h, a, b = datetime.fromtimestamp(now or time.time()).hour, st["night_from"], st["night_to"]
+    return bool(st["night"]) and (a <= h < b if a < b else a != b and (h >= a or h < b))
+
+def sound_threshold(st, now=None):
+    return st["night_threshold"] if sound_is_night(st, now) else st["threshold"]
 
 def save_sound_settings(data):
     cur = sound_settings()
@@ -7538,6 +7581,11 @@ VOICE_CLASSES = {"Speech", "Child speech, kid speaking", "Conversation", "Narrat
                  "Laughter", "Baby laughter", "Giggle", "Snicker", "Belly laugh", "Chuckle, chortle",
                  "Male speech, man speaking", "Female speech, woman speaking", "Singing", "Child singing",
                  "Male singing", "Female singing", "Chant", "Groan", "Grunt"}
+# Answers of the model that name no sound: kept in the file, never shown.
+NOISE_LABELS = {"Silence", "Inside, small room", "Inside, large room or hall", "Inside, public space",
+                "Outside, urban or manmade", "Outside, rural or natural", "White noise", "Pink noise", "Static",
+                "Noise", "Environmental noise", "Hum", "Mains hum", "Reverberation", "Echo", "Sound effect",
+                "Field recording"}
 GROUP_LABELS = {"man": "Father", "woman": "Mother", "child": "Children"}
 
 def sound_ai(raw):
@@ -7651,7 +7699,7 @@ def _sound_alert(raw, loudest, secs, threshold):
     elif c["group"] in GROUP_LABELS:
         log_event("sound", f"Loud voice: {GROUP_LABELS[c['group']]} · {loudest:.0f} dB for {secs} s", detail,
                   level="warn", **extra)
-    elif c.get("label"):
+    elif c.get("label") and c["label"] not in NOISE_LABELS:
         log_event("sound", f"Loud sound: {c['label']} · {loudest:.0f} dB for {secs} s", detail, level="warn", **extra)
     else:
         log_event("sound", f"Loud sound: {loudest:.0f} dB for {secs} s", detail, level="warn", **extra)
@@ -7660,6 +7708,8 @@ def voices_payload(days=7):
     import datetime as _dt
     data = _load_json(VOICE_FILE, [])
     data = [x for x in data if isinstance(x, list) and len(x) >= 5]
+    noise = [x for x in data if x[4] == "other" and len(x) > 7 and x[7] in NOISE_LABELS]
+    data = [x for x in data if not (x[4] == "other" and len(x) > 7 and x[7] in NOISE_LABELS)]
     today0 = _dt.datetime.combine(_dt.date.today(), _dt.time()).timestamp()
     per_day = []
     for d in range(days - 1, -1, -1):
@@ -7677,6 +7727,7 @@ def voices_payload(days=7):
             label = (x[7] if len(x) > 7 and x[7] else "Unknown sound")
             sounds[label] = sounds.get(label, 0) + 1
     return {"ok": True, "today": per_day[-1]["counts"], "days": per_day, "sounds": sounds,
+            "hidden": sum(1 for x in noise if x[0] >= today0),
             "ai": os.path.exists(os.path.join(SOUND_AI_DIR, "yamnet.tflite")),
             "events": [{"t": x[0], "secs": x[1], "db": x[2], "pitch": x[3], "group": x[4],
                         "sound": x[6] if len(x) > 6 else "", "label": x[7] if len(x) > 7 else "",
@@ -7695,6 +7746,7 @@ def voices_web_api():
 def _sound_second(rms_db, peak_db, samples=None):
     now = time.time()
     st = sound_settings()
+    st["threshold"] = sound_threshold(st, now)  # lower at night
     alert = None
     if samples is not None:
         _voice_feed(rms_db, samples, st)
@@ -7784,9 +7836,11 @@ def sound_payload():
             minutes.append([m[0], round(m[1], 1), round(m[2] / m[3], 1)])
         level, peak, error, running = _SOUND["level"], _SOUND["peak"], _SOUND["error"], _SOUND["running"]
         last_alert = _SOUND["last_alert"]
+    st = sound_settings()
     return {"ok": True, "running": running, "error": error, "level": level, "peak": peak,
             "live": live, "minutes": minutes, "last_alert": int(last_alert) or None,
-            "settings": sound_settings()}
+            "threshold_now": sound_threshold(st), "night_now": sound_is_night(st),
+            "settings": st}
 
 @app.route("/api/v1/sound")
 def api_sound():
@@ -7820,7 +7874,8 @@ def api_sound_settings():
 POWER_FILE = "/home/saif/.dashboard_power.json"
 POWER_SOURCES = {"national": "National grid", "generator": "Generator"}
 POWER_DEBOUNCE = 20
-_POWER = {"ac": None, "since": 0}
+POWER_LONG = 5 * 3600  # the generator here runs about 3 h; longer is suspicious
+_POWER = {"ac": None, "since": 0, "checked": 0}
 _POWER_LOCK = threading.Lock()
 
 def _ac_online():
@@ -7859,9 +7914,99 @@ def set_power_source(source, how):
         st = power_state()
         st["source"] = source
         st["changed_at"] = int(time.time())
-        st["history"] = (st["history"] + [[st["changed_at"], source, how]])[-200:]
+        st["history"] = (st["history"] + [[st["changed_at"], source, how]])[-1000:]
         _save_json(POWER_FILE, st)
     return st
+
+def power_stretches(st=None):
+    """[[start, source], ...] with corrections by hand applied. Every real
+    switch-over is a power drop, so only automatic entries start a stretch;
+    a correction renames the current one. One false extra drop turns every
+    later name around, which shows as a generator "running" for many hours:
+    then the stretches back to that false drop (a very short one) are renamed
+    as well."""
+    st = st or power_state()
+    segs, fixed = [], 0
+    for h in st["history"]:
+        if len(h) < 3:
+            continue
+        t, src, how = h[:3]
+        if how != "manual" or not segs:
+            segs.append([t, src])
+            continue
+        cur = segs[-1]
+        if cur[1] == src:
+            continue
+        i = len(segs) - 1
+        prev_long = i > 0 and segs[i - 1][1] == "generator" and cur[0] - segs[i - 1][0] > POWER_LONG
+        if prev_long or (cur[1] == "generator" and t - cur[0] > POWER_LONG):
+            j = i - 1
+            while j >= fixed and cur[0] - segs[j][0] <= 2 * 86400:
+                if segs[j + 1][0] - segs[j][0] < 1200:
+                    for k in range(j + 1, i):
+                        segs[k][1] = "national" if segs[k][1] == "generator" else "generator"
+                    break
+                j -= 1
+        cur[1] = src
+        fixed = i
+    out = []
+    for t, src in segs:
+        if not out or out[-1][1] != src:
+            out.append([t, src])
+    return out or [[st["changed_at"], st["source"]]]
+
+def power_stretch(st, now):
+    """Seconds the current source has been on."""
+    return max(0, int(now - power_stretches(st)[-1][0]))
+
+def power_report(days=30, now=None):
+    """Hours on each source per day, and the stretches for a day strip."""
+    now = now or time.time()
+    segs = power_stretches()
+    ends = [x[0] for x in segs[1:]] + [int(now)]
+    today = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    first = segs[0][0]
+    rows = []
+    for i in range(max(1, min(int(days), 90)) - 1, -1, -1):
+        d = today - timedelta(days=i)
+        a, b = d.timestamp(), (d + timedelta(days=1)).timestamp()
+        if b <= first:
+            continue
+        row = {"day": d.strftime("%Y-%m-%d"), "national": 0, "generator": 0, "runs": 0, "parts": []}
+        for (t, src), end in zip(segs, ends):
+            lo, hi = max(a, t), min(b, end)
+            if hi > lo:
+                row[src] += int(hi - lo)
+                row["parts"].append({"from": int(lo - a), "to": int(hi - a), "source": src})
+                if src == "generator" and t >= a:
+                    row["runs"] += 1
+        rows.append(row)
+    def total(sel):
+        return {k: sum(x[k] for x in sel) for k in ("national", "generator", "runs")} | {"days": len(sel)}
+    month = today.strftime("%Y-%m")
+    return {"ok": True, "since": int(first), "days": rows, "today": total(rows[-1:]), "week": total(rows[-7:]),
+            "month": total([x for x in rows if x["day"].startswith(month)])}
+
+def stretch_text(secs):
+    mins = max(1, round(secs / 60))
+    h, m = divmod(mins, 60)
+    return " ".join(([f"{h} h"] if h else []) + ([f"{m} min"] if m or not h else []))
+
+def power_suspect(st, now):
+    return st["source"] == "generator" and power_stretch(st, now) >= POWER_LONG
+
+def power_check():
+    """Ask once per stretch when the generator seems to run for too long:
+    most likely one switch-over was counted wrongly and the names swapped."""
+    with _POWER_LOCK:
+        st = power_state()
+        start = power_stretches(st)[-1][0]
+        if not power_suspect(st, time.time()) or st.get("asked") == start:
+            return
+        st["asked"] = start
+        _save_json(POWER_FILE, st)
+    log_event("power", "Still on the generator?", f"Generator ran for {stretch_text(time.time() - start)}",
+              level="warn", source="generator", since=int(start), ask=True)
 
 def power_loop():
     last_flip = 0.0
@@ -7869,6 +8014,12 @@ def power_loop():
     _POWER["since"] = time.time()
     while True:
         time.sleep(1)
+        if time.time() - _POWER["checked"] >= 60:
+            _POWER["checked"] = time.time()
+            try:
+                power_check()
+            except Exception as exc:  # never let the loop die
+                print(f"power check: {exc}", flush=True)
         ac = _ac_online()
         if ac is None or ac == _POWER["ac"]:
             continue
@@ -7878,22 +8029,30 @@ def power_loop():
         if time.time() - last_flip < POWER_DEBOUNCE:  # one switch-over can blink more than once
             continue
         last_flip = time.time()
-        new = "national" if power_state()["source"] == "generator" else "generator"
+        before = power_state()
+        old, lasted = before["source"], power_stretch(before, last_flip)
+        new = "national" if old == "generator" else "generator"
         set_power_source(new, "auto")
-        log_event("power", f"Power source: {POWER_SOURCES[new]}", "The laptop charger lost power for the switch-over",
-                  level="info", source=new)
+        # The phone app translates this exact wording (lib/events.dart).
+        log_event("power", f"Power source: {POWER_SOURCES[new]}", f"{POWER_SOURCES[old]} ran for {stretch_text(lasted)}",
+                  level="info", source=new, previous=old, previous_secs=lasted)
 
 def power_payload():
     st = power_state()
-    return {"ok": True, "source": st["source"], "label": POWER_SOURCES[st["source"]], "changed_at": st["changed_at"],
+    return {"ok": True, "source": st["source"], "label": POWER_SOURCES[st["source"]], "changed_at": int(power_stretches(st)[-1][0]),
+            "suspect": power_suspect(st, time.time()),
             "ac": _POWER["ac"] if _POWER["ac"] is not None else _ac_online(),
             "on_battery_since": int(_POWER["since"]) if _POWER["ac"] is False else None,
             "battery": _battery(), "history": list(reversed(st["history"][-30:]))}
 
 def _power_set_from_request():
-    source = str(_api_json().get("source", ""))
+    data = _api_json()
+    source = str(data.get("source", ""))
     if source not in POWER_SOURCES:
         return jsonify({"ok": False, "error": "source must be national or generator"}), 400
+    # An answer to an old notification must not touch a newer stretch.
+    if data.get("since") and str(data["since"]) != str(int(power_stretches()[-1][0])):
+        return jsonify({"ok": False, "error": "The power source has changed since then."}), 409
     if power_state()["source"] != source:
         set_power_source(source, "manual")
         log_event("power", f"Power source: {POWER_SOURCES[source]}", "Set by hand", level="info", source=source, auto=False)
@@ -7903,11 +8062,73 @@ def _power_set_from_request():
 def api_power():
     return _power_set_from_request() if request.method == "POST" else jsonify(power_payload())
 
+@app.route("/api/v1/power/report")
+def api_power_report():
+    return jsonify(power_report())
+
+@app.route("/api/power/report")
+def power_report_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    return jsonify(power_report())
+
 @app.route("/api/power", methods=["GET", "POST"])
 def power_web_api():
     if not logged():
         return jsonify({"ok": False, "error": "login required"}), 401
     return _power_set_from_request() if request.method == "POST" else jsonify(power_payload())
+
+# --- One notification every night that sums up the day. ---
+SUMMARY_FILE = "/home/saif/.dashboard_summary.json"
+SUMMARY_HOUR = 22
+
+def _busiest_device():
+    """The router has no per-device byte counters, so this goes by DNS requests."""
+    c = _CACHE.get("router_devices")
+    devices = c[1].get("devices", []) if isinstance(c, tuple) and len(c) == 2 and isinstance(c[1], dict) else []
+    names = {d.get("ipv4"): d.get("name") or d["ipv4"] for d in devices if d.get("ipv4")}
+    own = {a.get("address") for a in server_ips().get("ipv4", [])}
+    rows = [(v["queries"], names[ip]) for ip, v in _pihole_client_activity().items() if ip in names and ip not in own]
+    return max(rows)[1] if rows else None
+
+def summary_parts():
+    # The phone app translates each part (lib/events.dart): keep the wording.
+    parts = []
+    p = power_report(1)["today"]
+    parts += [f"{POWER_SOURCES[k]} {stretch_text(p[k])}" for k in ("national", "generator") if p[k] >= 60]
+    u = router_usage(1)["today"]
+    if u["down"] or u["up"]:
+        parts += [f"Download {u['down'] / 1e9:.1f} GB", f"Upload {u['up'] / 1e9:.1f} GB"]
+    try:
+        top = _busiest_device()
+    except Exception:
+        top = None
+    if top:
+        parts.append(f"Busiest device: {top.replace(' · ', ' ')}")
+    counts = voices_payload(1)["today"]
+    n, who = max((counts[g], g) for g in GROUP_LABELS)
+    if n:
+        parts.append(f"Loudest: {GROUP_LABELS[who]}, {n} times")
+    return parts
+
+def summary_tick(now=None):
+    now = now or datetime.now()
+    day = now.strftime("%Y-%m-%d")
+    if now.hour < SUMMARY_HOUR or _load_json(SUMMARY_FILE, {}).get("day") == day:
+        return False
+    _save_json(SUMMARY_FILE, {"day": day})
+    parts = summary_parts()
+    if parts:
+        log_event("summary", "Today at home", " · ".join(parts))
+    return bool(parts)
+
+def summary_loop():
+    while True:
+        time.sleep(60)
+        try:
+            summary_tick()
+        except Exception as exc:  # never let the loop die
+            print(f"summary loop: {exc}", flush=True)
 
 @app.route("/api/v1/widget")
 def api_widget():
@@ -7979,4 +8200,5 @@ if __name__ == "__main__":
     threading.Thread(target=event_watcher, name="event-watcher", daemon=True).start()
     threading.Thread(target=sound_loop, name="sound", daemon=True).start()
     threading.Thread(target=power_loop, name="power", daemon=True).start()
+    threading.Thread(target=summary_loop, name="summary", daemon=True).start()
     app.run(host="0.0.0.0", port=8088, threaded=True)
