@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v14.4"
+VERSION = "v14.5"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -447,6 +447,7 @@ def router_reboot():
     sent_at = router_call(go)
     with _ROUTER_LOCK:
         _ROUTER_HUB["s"] = None   # that login died with the router; no logout
+    _DOCTOR["rebooted_at"] = sent_at
     log_event("router", "Router restarting", "Back in about 2-3 minutes", level="warn", auto=False)
     return sent_at
 
@@ -894,6 +895,7 @@ NOTIFY_CATEGORIES = [   # key, event kinds, label, on by default
     ("sound", {"sound"}, "Loud sound at home (server microphone)", True),
     ("power", {"power"}, "Power source changes (national grid or generator)", True),
     ("summary", {"summary"}, "Daily summary at 10 PM", True),
+    ("heal", {"heal"}, "Self-repair: services, disk and battery", True),
 ]
 NOTIFY_FLAGS = [        # key, label, default
     ("manual", "Also notify for changes made by hand from the dashboard or app", False),
@@ -1250,9 +1252,7 @@ def _watch_change(key, value, on_change):
         on_change(prev, value)
 
 def watch_tick(n=0):
-    _watch_change("internet", internet(), lambda p, v: log_event(
-        "internet", "Internet is back" if v else "Internet is down",
-        "" if v else "The server cannot reach the internet.", level="info" if v else "critical"))
+    # Internet down/back events come from doctor_tick(), with the cause.
     for unit, (label, level) in WATCH_SERVICES.items():
         state = svc(unit)
         if state == "unknown":    # systemctl gave no answer (slow or busy), not a real stop
@@ -4376,6 +4376,28 @@ function copyIp(btn) {
             </div>
         </section>
 
+        <!-- Internet doctor: where the fault is; restarts the router only on a click -->
+        <section class="section" id="doctor_section">
+            <div class="health-grid" style="grid-template-columns:1fr;">
+                <div class="health-card" id="doc_card" style="--bar-color:#10b981;">
+                    <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+                        <div style="flex:1;min-width:220px;">
+                            <div class="health-label">Internet doctor</div>
+                            <div class="health-value" id="doc_title" style="font-size:20px;">&#8226;&#8226;&#8226;</div>
+                            <div id="doc_advice" style="font-size:13px;color:var(--text-muted);"></div>
+                        </div>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                            <button type="button" id="doc_restart" onclick="docRestart()" style="display:none;padding:8px 14px;border-radius:10px;border:0;background:#dc2626;color:#fff;cursor:pointer;font-weight:700;">Restart router</button>
+                            <button type="button" id="doc_check" onclick="docCheck()" style="padding:8px 14px;border-radius:10px;border:1px solid var(--border);background:transparent;cursor:pointer;font-weight:700;">Check now</button>
+                            <a href="/internet-report.pdf" target="_blank" rel="noopener" style="padding:8px 14px;border-radius:10px;border:1px solid var(--border);font-weight:700;text-decoration:none;color:inherit;">PDF report</a>
+                        </div>
+                    </div>
+                    <div id="doc_checks" style="display:flex;gap:16px;flex-wrap:wrap;font-size:13px;margin-top:10px;font-variant-numeric:tabular-nums;"></div>
+                    <div id="doc_outages" style="font-size:13px;margin-top:10px;color:var(--text-muted);"></div>
+                </div>
+            </div>
+        </section>
+
         <!-- Sound level: the server microphone, level only, no audio -->
         <section class="section" id="sound_section">
             <div class="section-header">
@@ -6006,6 +6028,37 @@ function copyIp(btn) {
             }catch(e){}
         }
         setInterval(pollPower, 5000); pollPower();
+        let docDiag = null;
+        function docApply(d){
+            if(!d.ok) return;
+            const l = d.last, c = l ? l.checks : null;
+            docDiag = l ? l.id : null;
+            document.getElementById('doc_title').textContent = l ? l.title : 'Not checked yet';
+            document.getElementById('doc_advice').textContent = l ? [l.advice, 'Checked ' + new Date(l.t*1000).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit',hour12:true})].filter(Boolean).join(' · ') : '';
+            document.getElementById('doc_card').style.setProperty('--bar-color', !l || l.code === 'ok' ? '#10b981' : (c.internet ? '#f59e0b' : '#dc2626'));
+            document.getElementById('doc_restart').style.display = l && l.can_restart ? '' : 'none';
+            document.getElementById('doc_checks').innerHTML = !c ? '' : [['Router', c.router], ['Fiber', c.fiber ? c.fiber.online : null], ['Sign-in to provider', c.wan ? c.wan.status === 'Connected' : null], ['Internet', c.internet], ['DNS', c.dns && c.dns_local]]
+                .map(x => '<span>' + (x[1] == null ? '&#8212;' : x[1] ? '&#9989;' : '&#10060;') + ' ' + x[0] + '</span>').join('')
+                + (c.line && c.line.ms != null ? '<span>Response <b>' + c.line.ms + ' ms</b>, lost <b>' + c.line.loss + '%</b></span>' : '');
+            document.getElementById('doc_outages').textContent = 'Last 30 days: ' + d.month.count + ' outages, ' + pwDur(d.month.secs) + ' in total';
+        }
+        async function pollDoctor(){
+            if(document.hidden) return;
+            try{ const r = await fetch('/api/doctor', {cache:'no-store', credentials:'same-origin'}); if(r.ok) docApply(await r.json()); }catch(e){}
+        }
+        async function docCheck(){
+            const b = document.getElementById('doc_check'); b.disabled = true; b.textContent = 'Checking…';
+            try{ const r = await fetch('/api/doctor', {method:'POST', credentials:'same-origin'}); if(r.ok) docApply(await r.json()); }catch(e){}
+            b.disabled = false; b.textContent = 'Check now';
+        }
+        async function docRestart(){
+            if(!confirm('Restart the router? The internet stops for about 2-3 minutes.')) return;
+            try{
+                const r = await fetch('/api/doctor/restart-router', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body: JSON.stringify({diag: docDiag})});
+                const d = await r.json(); alert(d.message || d.error); pollDoctor();
+            }catch(e){ alert('The server did not answer.'); }
+        }
+        setInterval(pollDoctor, 30000); pollDoctor();
         setInterval(() => pollSound(false), 1000);
         setInterval(() => pollSound(true), 30000);
         pollSound(true);
@@ -6623,6 +6676,7 @@ def control_service(sname, action):
 def _control_service(sname, action):
     if sname in SERVICE_ALLOWLIST and action in {"start", "stop", "restart"}:
         note_manual(f"svc:{sname}")
+        note_service_stop(sname, action)
         try:
             result = subprocess.run(["sudo", "systemctl", action, sname],
                                     check=False, capture_output=True, text=True, timeout=20)
@@ -6925,7 +6979,11 @@ _ACTION_HINTS = {"youtube": ("groups",), "group": ("groups",), "pihole": ("pihol
                  "restart": ("svc:openvpn-client@proton", "svc:jellyfin", "svc:filebrowser")}
 
 def _note_action(name):
-    note_manual(*_ACTION_HINTS.get(re.split(r"[_/]", name, 1)[0], ()))
+    hints = _ACTION_HINTS.get(re.split(r"[_/]", name, 1)[0], ())
+    note_manual(*hints)
+    for h in hints:
+        if h.startswith("svc:") and name.endswith(("_on", "_off")):
+            note_service_stop(h[4:], "stop" if name.endswith("_off") else "start")
 
 @app.route("/action/<path:name>", methods=["GET", "POST"])
 def action(name):
@@ -7387,8 +7445,21 @@ def push_event_async(event):
         return
     data = {"type": "event", "id": event.get("id"), "kind": event.get("kind"), "level": event.get("level"),
             "title": event.get("title"), "detail": event.get("detail", ""), "t": event.get("t"),
-            "mac": event.get("mac"), "ask": "1" if event.get("ask") else None, "since": event.get("since")}
-    threading.Thread(target=push_send, args=(data,), name="push", daemon=True).start()
+            "mac": event.get("mac"), "ask": "1" if event.get("ask") else None, "since": event.get("since"), "diag": event.get("diag")}
+    threading.Thread(target=_push_or_note, args=(data,), name="push", daemon=True).start()
+
+def _push_or_note(data):
+    """With the internet down Google is out of reach: the event is marked, and
+    the app's own background check (home Wi-Fi) shows it instead."""
+    sent, errors = push_send(data)
+    if sent or not errors:
+        return
+    with _EVENTS_LOCK:
+        rows = _load_json(EVENTS_FILE, [])
+        for e in rows:
+            if str(e.get("id")) == str(data["id"]):
+                e["undelivered"] = True
+        _save_json(EVENTS_FILE, rows)
 
 @app.route("/api/v1/push/register", methods=["POST"])
 def api_push_register():
@@ -8079,6 +8150,732 @@ def power_web_api():
     return _power_set_from_request() if request.method == "POST" else jsonify(power_payload())
 
 # --- One notification every night that sums up the day. ---
+# --- Internet doctor: finds where the fault is (router, fiber, login to the
+#     provider, provider, DNS, a busy line) when the internet stops or turns
+#     slow. It never restarts the router by itself: it only offers it, and
+#     the restart runs when the user taps the button. ---
+DOCTOR_FILE = "/home/saif/.dashboard_doctor.json"
+LINE_QUALITY_FILE = "/home/saif/.dashboard_line_quality.json"
+DOCTOR_TICK = 15
+DOCTOR_RECHECK = 180         # seconds between checks while the internet is down
+QUALITY_SECONDS = 300
+QUALITY_DAYS = 14
+QUALITY_BAD_LOSS = 20        # percent
+QUALITY_BAD_MS = 250
+QUALITY_BAD_RUNS = 3         # bad samples in a row before it counts
+QUALITY_QUIET = 3 * 3600     # one "slow" alert per 3 hours
+RESTART_VALID = 1800         # an old notification must not restart the router later
+RESTART_GAP = 600
+DOCTOR_PROBES = (("1.1.1.1", 443), ("8.8.8.8", 443), ("9.9.9.9", 443))
+# code: (title, what to do, whether a router restart may help, side).
+# The phone app translates this exact wording (lib/ar.dart).
+DOCTOR_CAUSES = {
+    "ok": ("Everything works", "", False, ""),
+    "router_restart": ("The router is restarting", "It is back in about 2-3 minutes.", False, "home"),
+    "router_power": ("The router has no power", "The power source changed or is off. It comes back by itself after the router starts.", False, "home"),
+    "router_down": ("The router does not answer", "Check its power, then unplug it for 10 seconds. The server cannot restart it like this.", False, "home"),
+    "fiber_down": ("The fiber line is cut", "A restart does not help. Check the thin fiber cable at the router, then call the provider.", False, "provider"),
+    "login_down": ("The router cannot sign in to the provider", "A router restart often fixes this. If it does not, call the provider.", True, "provider"),
+    "provider": ("The provider has a fault", "The router and fiber are fine. Wait a few minutes, or restart the router once.", True, "provider"),
+    "dns_pihole": ("Pi-hole stopped answering", "The server restarts Pi-hole by itself.", False, "home"),
+    "dns_upstream": ("Website names do not resolve", "The line works but the DNS service behind Pi-hole does not answer.", False, "home"),
+    "busy": ("The line is full", "A device at home is downloading or uploading a lot. It is fine again when that ends.", False, "home"),
+    "fiber_weak": ("The fiber signal is weak", "Check that the fiber cable is not bent, then call the provider.", False, "provider"),
+    "router_slow": ("The router answers slowly", "A router restart often fixes this.", True, "home"),
+    "slow": ("The provider's line is slow", "The router and fiber are fine. A restart may help once; if not, it is on the provider's side.", True, "provider"),
+}
+_DOCTOR = {"rebooted_at": 0.0, "bad": 0, "dns_bad": 0, "quality_at": 0.0, "quiet_until": 0.0}
+_DOCTOR_LOCK = threading.Lock()      # the state file
+_DOCTOR_RUN = threading.Lock()       # one diagnosis at a time
+
+def _doctor_state():
+    st = _load_json(DOCTOR_FILE, {})
+    st.setdefault("causes", {})
+    return st
+
+def _doctor_update(**kw):
+    with _DOCTOR_LOCK:
+        st = _doctor_state()
+        st.update(kw)
+        _save_json(DOCTOR_FILE, st)
+    return st
+
+def ping_stats(host, count=8):
+    """{'loss': percent, 'ms': average or None}; None when ping could not run."""
+    try:
+        out = subprocess.run(["ping", "-n", "-q", "-c", str(count), "-i", "0.3", "-W", "2", host],
+                             capture_output=True, text=True, timeout=count * 0.3 + 8, env={**os.environ, "LC_ALL": "C"}).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    loss = re.search(r"([\d.]+)% packet loss", out)
+    ms = re.search(r"= [\d.]+/([\d.]+)/", out)
+    if not loss:
+        return None
+    return {"loss": round(float(loss.group(1))), "ms": round(float(ms.group(1)), 1) if ms else None}
+
+def _tcp_ok(host, port, timeout=2.5):
+    try:
+        socket.create_connection((host, port), timeout).close()
+        return True
+    except OSError:
+        return False
+
+def dns_answers(server, name, tries=2):
+    """True when the DNS server gives a real answer ("no such name" counts)."""
+    for _ in range(tries):
+        qid = secrets.token_bytes(2)
+        q = qid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+        q += b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00\x00\x01\x00\x01"
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(3)
+                s.connect((server, 53))
+                s.send(q)
+                r = s.recv(1500)
+            if len(r) >= 4 and r[:2] == qid and (r[3] & 15) in (0, 3):
+                return True
+        except OSError:
+            pass
+    return False
+
+def _line_busy():
+    """True when the home itself fills the line right now."""
+    router_live()
+    time.sleep(9)
+    pts = router_live()["points"][-4:]
+    if not pts:
+        return False
+    speeds = speed_history(12)
+    def typical(key):
+        vals = sorted(v for v in (_fnum(r.get(key)) for r in speeds) if v)
+        return vals[len(vals) // 2] * 1e6 if vals else None
+    down, up = typical("down"), typical("up")
+    avg = lambda k: sum(p[k] for p in pts) / len(pts)
+    return bool((down and avg("down_bps") > 0.6 * down) or (up and avg("up_bps") > 0.6 * up))
+
+def doctor_verdict(c):
+    """The cause code for a set of check results (pure, see doctor_checks)."""
+    f, w = c.get("fiber") or {}, c.get("wan") or {}
+    if not c["internet"]:
+        if c.get("rebooted"):
+            return "router_restart"
+        if not c["router"]:
+            return "router_power" if c.get("power_changed") else "router_down"
+        if f.get("online") is False:
+            return "fiber_down"
+        if w.get("status") and w["status"].lower() != "connected":
+            return "login_down"
+        return "provider"
+    if not c["dns_local"]:
+        return "dns_pihole"
+    if not c["dns"]:
+        return "dns_upstream"
+    q, rq = c.get("line") or {}, c.get("router_ping") or {}
+    if (q.get("loss") or 0) >= QUALITY_BAD_LOSS or (q.get("ms") or 0) >= QUALITY_BAD_MS:
+        if (rq.get("loss") or 0) >= QUALITY_BAD_LOSS or (rq.get("ms") or 0) >= 100:
+            return "router_slow"
+        if f.get("rx_level") in ("warn", "bad"):
+            return "fiber_weak"
+        return "busy" if c.get("busy") else "slow"
+    if f.get("rx_level") in ("warn", "bad"):
+        return "fiber_weak"
+    return "ok"
+
+def doctor_checks():
+    url = urllib.parse.urlparse(ROUTER_URL) if ROUTER_URL else None
+    host, port = (url.hostname, url.port or 80) if url else (None, 80)
+    with ThreadPoolExecutor(8) as ex:
+        router = ex.submit(lambda: _tcp_ok(host, port) or _tcp_ok(host, port) if host else True)
+        net = [ex.submit(_tcp_ok, h, p) for h, p in DOCTOR_PROBES]
+        line = ex.submit(ping_stats, "1.1.1.1")
+        rping = ex.submit(ping_stats, host) if host else None
+        dns_local = ex.submit(dns_answers, "127.0.0.1", "pi.hole")
+        # A new name each time, so a cached answer cannot hide a fault.
+        dns = ex.submit(dns_answers, "127.0.0.1", secrets.token_hex(5) + ".example.com")
+        c = {"router": router.result(), "internet": any(x.result() for x in net), "line": line.result(),
+             "router_ping": rping.result() if rping else None, "dns_local": dns_local.result(), "dns": dns.result()}
+    st = router_status(fresh=True) if c["router"] and ROUTER_USER and ROUTER_PASSWORD else {}
+    f, w = st.get("fiber") or {}, st.get("wan") or {}
+    c["fiber"] = {k: f.get(k) for k in ("online", "rx_dbm", "rx_level")} if f else None
+    c["wan"] = {k: w.get(k) for k in ("status", "uptime_seconds")} if w else None
+    now = time.time()
+    c["rebooted"] = now - _DOCTOR["rebooted_at"] < 360
+    c["power_changed"] = _ac_online() is False or now - power_stretches()[-1][0] < 600
+    if c["internet"] and doctor_verdict(c) == "slow":
+        c["busy"] = _line_busy()
+    return c
+
+def doctor_run():
+    """Checks everything now and saves the result as the last diagnosis."""
+    with _DOCTOR_RUN:
+        c = doctor_checks()
+        code = doctor_verdict(c)
+        diag = {"id": secrets.token_hex(4), "t": int(time.time()), "code": code, "checks": c}
+        _doctor_update(last=diag)
+    return diag
+
+def doctor_restartable(diag, now=None):
+    now = now or time.time()
+    return bool(diag) and DOCTOR_CAUSES.get(diag.get("code"), DOCTOR_CAUSES["ok"])[2] \
+        and now - diag.get("t", 0) < RESTART_VALID and now - _DOCTOR["rebooted_at"] > RESTART_GAP
+
+def doctor_view(diag):
+    if not diag:
+        return None
+    title, advice, _, side = DOCTOR_CAUSES.get(diag.get("code"), DOCTOR_CAUSES["ok"])
+    return {**diag, "title": title, "advice": advice, "side": side, "can_restart": doctor_restartable(diag)}
+
+def _doctor_event(title, diag, level):
+    cause = DOCTOR_CAUSES[diag["code"]]
+    ask = doctor_restartable(diag)
+    log_event("internet", title, f"{cause[0]} · {cause[1]}", level=level, ask=ask or None, diag=diag["id"] if ask else None)
+
+def _outage_started():
+    cur = _load_json(INTERNET_STATE_FILE, {}).get("current")
+    return int(cur["started_ts"]) if isinstance(cur, dict) and cur.get("started_ts") else None
+
+def doctor_tick(now=None):
+    """Follows the outage monitor: one event when the internet stops, with the
+    cause, and one when it is back, with how long it took."""
+    now = now or time.time()
+    up, down = internet(), _doctor_state().get("down")
+    if not up:
+        if down and now - down["checked"] < DOCTOR_RECHECK:
+            return
+        diag = doctor_run()
+        if diag["checks"]["internet"] and not down:
+            return                # it came back during the check; the monitor catches up
+        if not down:
+            down = {"since": _outage_started() or int(now), "code": diag["code"]}
+            _doctor_event("Internet is down", diag, "info" if diag["code"] == "router_restart" else "critical")
+        elif not diag["checks"]["internet"]:
+            down["code"] = diag["code"]
+        _doctor_update(down={**down, "checked": time.time()})
+    elif down:
+        with _DOCTOR_LOCK:
+            st = _doctor_state()
+            st["causes"][str(down["since"])] = down["code"]
+            st["causes"] = dict(sorted(st["causes"].items())[-300:])
+            st["down"] = None
+            _save_json(DOCTOR_FILE, st)
+        log_event("internet", "Internet is back", f"Down for {stretch_text(now - down['since'])} · {DOCTOR_CAUSES[down['code']][0]}")
+
+def line_quality(hours=24):
+    cutoff = time.time() - hours * 3600
+    return [r for r in _load_json(LINE_QUALITY_FILE, []) if r.get("t", 0) >= cutoff]
+
+def quality_tick():
+    """A ping sample every 5 minutes; three bad ones in a row start a diagnosis."""
+    q = ping_stats("1.1.1.1", 10)
+    if q is None or not internet():   # a real outage is doctor_tick's job
+        _DOCTOR["bad"] = 0
+        return
+    now = int(time.time())
+    rows = [r for r in _load_json(LINE_QUALITY_FILE, []) if r.get("t", 0) >= now - QUALITY_DAYS * 86400]
+    _save_json(LINE_QUALITY_FILE, rows + [{"t": now, "ms": q["ms"], "loss": q["loss"]}])
+    bad = (q["loss"] >= QUALITY_BAD_LOSS or (q["ms"] or 0) >= QUALITY_BAD_MS
+           or not dns_answers("127.0.0.1", secrets.token_hex(5) + ".example.com"))
+    _DOCTOR["bad"] = _DOCTOR["bad"] + 1 if bad else 0
+    if _DOCTOR["bad"] < QUALITY_BAD_RUNS or now < _DOCTOR["quiet_until"]:
+        return
+    diag = doctor_run()
+    if diag["code"] == "ok" or not diag["checks"]["internet"]:
+        return
+    _DOCTOR["quiet_until"] = now + QUALITY_QUIET
+    if diag["code"] != "busy":        # the family downloading is not a fault
+        _doctor_event("Internet is slow", diag, "warn")
+
+def dns_tick():
+    """Pi-hole can run and still not answer; a minute of silence restarts it."""
+    if dns_answers("127.0.0.1", "pi.hole") or not heal_settings()["services"]:
+        _DOCTOR["dns_bad"] = 0
+        return
+    _DOCTOR["dns_bad"] += 1
+    if _DOCTOR["dns_bad"] != 4 or svc("pihole-FTL") != "active" or _updating():
+        return                    # a stopped Pi-hole is heal_services' job
+    subprocess.run(["sudo", "-n", "systemctl", "restart", "pihole-FTL"], capture_output=True, timeout=90)
+    time.sleep(5)
+    if dns_answers("127.0.0.1", "pi.hole"):
+        log_event("heal", "Repaired: Pi-hole DNS", "It did not answer, the server restarted it", level="warn", unit="pihole-FTL")
+    else:
+        log_event("heal", "Could not repair Pi-hole DNS", "It still does not answer after a restart", level="critical", unit="pihole-FTL")
+
+def doctor_loop():
+    time.sleep(20)
+    while True:
+        try:
+            doctor_tick()
+            dns_tick()
+            if time.time() - _DOCTOR["quality_at"] >= QUALITY_SECONDS:
+                _DOCTOR["quality_at"] = time.time()
+                quality_tick()
+        except Exception as exc:  # never let the loop die
+            print(f"doctor: {exc}", flush=True)
+        time.sleep(DOCTOR_TICK)
+
+def outage_list(days=30):
+    """Newest first, each with its cause when the doctor saw it."""
+    state, causes = _load_json(INTERNET_STATE_FILE, {}), _doctor_state()["causes"]
+    cutoff, rows = time.time() - days * 86400, []
+    for o in state.get("outages", []):
+        try:
+            start, end = float(o["started_ts"]), float(o["ended_ts"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end >= cutoff:
+            code = causes.get(str(int(start)))
+            rows.append({"start": int(start), "end": int(end), "secs": int(end - start), "code": code,
+                         "title": DOCTOR_CAUSES[code][0] if code in DOCTOR_CAUSES else None,
+                         "side": DOCTOR_CAUSES[code][3] if code in DOCTOR_CAUSES else None})
+    return rows
+
+def doctor_payload():
+    st = _doctor_state()
+    rows = outage_list(30)
+    q = line_quality(24)
+    ms = [r["ms"] for r in q if r["ms"] is not None]
+    return {"ok": True, "online": internet(), "down_since": (st.get("down") or {}).get("since"),
+            "last": doctor_view(st.get("last")), "outages": rows[:30],
+            "month": {"count": len(rows), "secs": sum(r["secs"] for r in rows),
+                      "provider": sum(1 for r in rows if r["side"] == "provider")},
+            "quality": q, "avg_ms": round(sum(ms) / len(ms), 1) if ms else None,
+            "avg_loss": round(sum(r["loss"] for r in q) / len(q), 1) if q else None}
+
+def _doctor_restart_from_request():
+    """The only way the doctor restarts the router: the user's tap."""
+    diag = _doctor_state().get("last")
+    if not diag or str(_api_json().get("diag", "")) != diag["id"] or not doctor_restartable(diag):
+        return jsonify({"ok": False, "error": "This check is too old. Run the check again."}), 409
+    try:
+        start_reboot(False)
+    except (RouterError, OSError) as exc:
+        return jsonify({"ok": False, "error": f"Router reboot failed: {exc}"}), 502
+    return jsonify({"ok": True, "message": "Router is restarting. Internet is back in about 2-3 minutes."})
+
+# The report the user can hand to the provider. Arabic text needs shaping, so
+# it is drawn with the system's Pango, not a plain PDF library.
+REPORT_AR = {
+    "ok": "طبيعي", "router_restart": "إعادة تشغيل الراوتر", "router_power": "انقطاع الكهرباء عن الراوتر",
+    "router_down": "الراوتر لا يستجيب", "fiber_down": "انقطاع خط الفايبر", "login_down": "فشل اتصال الراوتر بالشركة (PPPoE)",
+    "provider": "عطل من جهة الشركة", "dns_pihole": "خلل DNS داخل البيت", "dns_upstream": "خلل DNS",
+    "busy": "استهلاك عالٍ داخل البيت", "fiber_weak": "ضعف إشارة الفايبر", "router_slow": "بطء الراوتر", "slow": "بطء من جهة الشركة",
+}
+
+def _ar_duration(secs):
+    m = max(0, int(round(secs / 60)))
+    if m == 0:
+        return f"{int(secs)} ثانية"
+    h, m = divmod(m, 60)
+    return " و".join(x for x in ((f"{h} ساعة" if h else ""), (f"{m} دقيقة" if m else "")) if x)
+
+def speed_tests(days=30):
+    rows, cutoff = [], datetime.now() - timedelta(days=days)
+    try:
+        with open(SPEEDTEST_HISTORY_FILE) as fh:
+            for line in fh:
+                x = line.strip().split("|")
+                if len(x) < 4:
+                    continue
+                try:
+                    at = datetime.strptime(x[3][:16], "%Y-%m-%d %H:%M")
+                    if at >= cutoff:
+                        rows.append((at, float(x[0]), float(x[1])))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return rows
+
+class _PdfPage:
+    """A4 pages with right-to-left text. Uses the system's Pango and cairo
+    through ctypes: they shape Arabic, and nothing has to be installed."""
+    W, H, M = 595, 842, 42
+    _libs = None
+
+    @classmethod
+    def libs(cls):
+        if cls._libs is None:
+            import ctypes as C
+            P, D, I, S = C.c_void_p, C.c_double, C.c_int, C.c_char_p
+            cairo, pango, pc, gobj = (C.CDLL(n) for n in ("libcairo.so.2", "libpango-1.0.so.0", "libpangocairo-1.0.so.0", "libgobject-2.0.so.0"))
+            for lib, name, res, args in (
+                    (cairo, "cairo_pdf_surface_create", P, [S, D, D]), (cairo, "cairo_create", P, [P]),
+                    (cairo, "cairo_set_source_rgb", None, [P, D, D, D]), (cairo, "cairo_rectangle", None, [P, D, D, D, D]),
+                    (cairo, "cairo_fill", None, [P]), (cairo, "cairo_move_to", None, [P, D, D]), (cairo, "cairo_show_page", None, [P]),
+                    (cairo, "cairo_status", I, [P]), (cairo, "cairo_destroy", None, [P]),
+                    (cairo, "cairo_surface_finish", None, [P]), (cairo, "cairo_surface_destroy", None, [P]),
+                    (pango, "pango_font_description_from_string", P, [S]), (pango, "pango_font_description_free", None, [P]),
+                    (pango, "pango_layout_set_font_description", None, [P, P]), (pango, "pango_layout_set_width", None, [P, I]),
+                    (pango, "pango_layout_set_auto_dir", None, [P, I]), (pango, "pango_layout_set_alignment", None, [P, I]),
+                    (pango, "pango_layout_get_context", P, [P]), (pango, "pango_context_set_base_dir", None, [P, I]),
+                    (pango, "pango_layout_context_changed", None, [P]), (pango, "pango_layout_set_text", None, [P, S, I]),
+                    (pango, "pango_layout_get_pixel_size", None, [P, C.POINTER(I), C.POINTER(I)]),
+                    (pc, "pango_cairo_create_layout", P, [P]), (pc, "pango_cairo_show_layout", None, [P, P]),
+                    (gobj, "g_object_unref", None, [P])):
+                f = getattr(lib, name)
+                f.restype, f.argtypes = res, args
+            cls._libs = (cairo, pango, pc, gobj, I)
+        return cls._libs
+
+    def __init__(self, path):
+        self.cairo, self.pango, self.pc, self.gobj, self.int = self.libs()
+        self.surface = self.cairo.cairo_pdf_surface_create(path.encode(), self.W, self.H)
+        self.cr = self.cairo.cairo_create(self.surface)
+        self.y = self.M
+
+    def rect(self, x, y, w, h, color):
+        self.cairo.cairo_set_source_rgb(self.cr, *color)
+        self.cairo.cairo_rectangle(self.cr, x, y, w, h)
+        self.cairo.cairo_fill(self.cr)
+
+    def text(self, s, size=11, bold=False, color=(0.12, 0.12, 0.16), x=None, width=None, center=False, at=None):
+        lay = self.pc.pango_cairo_create_layout(self.cr)
+        font = self.pango.pango_font_description_from_string(f"Noto Kufi Arabic, DejaVu Sans {'Bold ' if bold else ''}{size}px".encode())
+        self.pango.pango_layout_set_font_description(lay, font)
+        self.pango.pango_layout_set_width(lay, int((width or self.W - 2 * self.M) * 1024))
+        self.pango.pango_layout_set_auto_dir(lay, 0)
+        self.pango.pango_context_set_base_dir(self.pango.pango_layout_get_context(lay), 1)   # right to left
+        self.pango.pango_layout_context_changed(lay)
+        self.pango.pango_layout_set_alignment(lay, 1 if center else 2)   # centre or right
+        self.pango.pango_layout_set_text(lay, s.encode(), -1)
+        self.cairo.cairo_set_source_rgb(self.cr, *color)
+        self.cairo.cairo_move_to(self.cr, self.M if x is None else x, self.y if at is None else at)
+        self.pc.pango_cairo_show_layout(self.cr, lay)
+        w, h = self.int(), self.int()
+        self.pango.pango_layout_get_pixel_size(lay, w, h)
+        self.pango.pango_font_description_free(font)
+        self.gobj.g_object_unref(lay)
+        return h.value
+
+    def room(self, h):
+        if self.y + h > self.H - self.M:
+            self.cairo.cairo_show_page(self.cr)
+            self.y = self.M
+
+    def table(self, title, heads, widths, data):
+        full = self.W - 2 * self.M
+        def line(cells, head=False):
+            self.room(22)
+            if head:
+                self.rect(self.M, self.y, full, 21, (0.29, 0.2, 0.72))
+            x = self.W - self.M
+            for cell, part in zip(cells, widths):
+                x -= part * full
+                self.text(cell, 10, head, (1, 1, 1) if head else (0.12, 0.12, 0.16), x=x + 5, width=part * full - 10, at=self.y + 2)
+            self.y += 21
+            if not head:
+                self.rect(self.M, self.y, full, 0.6, (0.87, 0.87, 0.9))
+        self.room(70)
+        self.y += self.text(title, 14, True) + 6
+        line(heads, True)
+        for cells in data:
+            line(cells)
+        self.y += 16
+
+    def close(self):
+        status = self.cairo.cairo_status(self.cr)
+        self.cairo.cairo_destroy(self.cr)
+        self.cairo.cairo_surface_finish(self.surface)
+        self.cairo.cairo_surface_destroy(self.surface)
+        if status:
+            raise ValueError(f"drawing error {status}")
+
+_REPORT_LOCK = threading.Lock()
+
+def internet_report_pdf(days=30):
+    stamp = lambda t: datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")
+    ltr = lambda s: f"⁦{s}⁩"
+    now, grey = time.time(), (0.4, 0.4, 0.45)
+    rows, speeds, q = outage_list(days), speed_tests(days), line_quality(days * 24)
+    with _REPORT_LOCK, tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "report.pdf")
+        p = _PdfPage(path)
+        p.y += p.text("تقرير خط الإنترنت", 22, True) + 4
+        p.y += p.text(f"الفترة: من {ltr(stamp(now - days * 86400)[:10])} إلى {ltr(stamp(now)[:10])} ({days} يوم)", 11, color=grey) + 16
+        tiles = [("عدد الانقطاعات", str(len(rows))), ("مجموع وقت الانقطاع", _ar_duration(sum(r["secs"] for r in rows)) if rows else "لا يوجد"),
+                 ("أطول انقطاع", _ar_duration(max(r["secs"] for r in rows)) if rows else "لا يوجد"),
+                 ("انقطاعات سببها الشركة", str(sum(1 for r in rows if r["side"] == "provider")))]
+        tw = (p.W - 2 * p.M - 3 * 8) / 4
+        for i, (label, value) in enumerate(tiles):
+            x = p.W - p.M - (i + 1) * tw - i * 8
+            p.rect(x, p.y, tw, 62, (0.955, 0.95, 0.985))
+            p.text(label, 9, color=grey, x=x + 4, width=tw - 8, center=True, at=p.y + 7)
+            p.text(value, 11 if len(value) > 12 else 13, True, x=x + 4, width=tw - 8, center=True, at=p.y + 29)
+        p.y += 80
+        if rows:
+            p.table("الانقطاعات", ["البداية", "النهاية", "المدة", "السبب"], [0.22, 0.22, 0.22, 0.34],
+                    [[ltr(stamp(r["start"])), ltr(stamp(r["end"])), _ar_duration(r["secs"]), REPORT_AR.get(r["code"], "غير مسجل")] for r in rows])
+        data = []
+        for label, a, b in (("بعد منتصف الليل (12 - 6 ص)", 0, 6), ("الصباح (6 ص - 12 ظ)", 6, 12), ("العصر (12 - 6 م)", 12, 18), ("المساء (6 م - 12 ص)", 18, 24)):
+            v = [s for s in speeds if a <= s[0].hour < b]
+            if v:
+                data.append([label, str(len(v))] + [ltr(f"{n:.1f} Mbps") for n in (
+                    sum(s[1] for s in v) / len(v), min(s[1] for s in v), sum(s[2] for s in v) / len(v))])
+        if data:
+            p.table("قياسات السرعة حسب الوقت", ["الوقت", "عدد القياسات", "معدل التنزيل", "أقل تنزيل", "معدل الرفع"], [0.31, 0.18, 0.17, 0.17, 0.17], data)
+        ms = [r["ms"] for r in q if r["ms"] is not None]
+        if ms:
+            bad = sum(1 for r in q if r["loss"] >= QUALITY_BAD_LOSS or (r["ms"] or 0) >= QUALITY_BAD_MS)
+            p.table("جودة الاتصال (فحص كل 5 دقائق)", ["عدد الفحوصات", "معدل زمن الاستجابة", "معدل فقدان البيانات", "فحوصات سيئة"], [0.25] * 4,
+                    [[str(len(q)), ltr(f"{sum(ms) / len(ms):.0f} ms"), ltr(f"{sum(r['loss'] for r in q) / len(q):.1f}%"), str(bad)]])
+        p.room(60)
+        p.text("قيست هذه الأرقام تلقائياً من داخل البيت. سبب كل انقطاع هو تشخيص آلي وقت حدوثه، و«غير مسجل» تعني أن الانقطاع حدث قبل تشغيل التشخيص. "
+               "قياس السرعة يتأثر باستعمال الأجهزة الأخرى وقت القياس.", 9, color=grey)
+        p.close()
+        with open(path, "rb") as fh:
+            return fh.read()
+
+def _doctor_report_response():
+    days = max(1, min(int(_fnum(request.args.get("days")) or 30), 90))
+    try:
+        pdf = internet_report_pdf(days)
+    except (OSError, AttributeError, ValueError) as exc:
+        return jsonify({"ok": False, "error": f"The report could not be made: {exc}"}), 500
+    return pdf, 200, {"Content-Type": "application/pdf", "Cache-Control": "no-store",
+                      "Content-Disposition": f'inline; filename="internet-report-{datetime.now():%Y-%m-%d}.pdf"'}
+
+@app.route("/api/v1/doctor")
+def api_doctor():
+    return jsonify(doctor_payload())
+
+@app.route("/api/v1/doctor/check", methods=["POST"])
+def api_doctor_check():
+    doctor_run()
+    return jsonify(doctor_payload())
+
+@app.route("/api/v1/doctor/restart-router", methods=["POST"])
+def api_doctor_restart():
+    return _doctor_restart_from_request()
+
+@app.route("/api/v1/doctor/report.pdf")
+def api_doctor_report():
+    return _doctor_report_response()
+
+@app.route("/api/doctor", methods=["GET", "POST"])
+def doctor_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    if request.method == "POST":
+        doctor_run()
+    return jsonify(doctor_payload())
+
+@app.route("/api/doctor/restart-router", methods=["POST"])
+def doctor_restart_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    return _doctor_restart_from_request()
+
+@app.route("/internet-report.pdf")
+def doctor_report_web():
+    if not logged():
+        return redirect("/")
+    return _doctor_report_response()
+
+# --- Self-repair: starts a failed service again, frees disk space, and shuts
+#     the laptop down cleanly before its battery is empty. Never touches
+#     personal files, and leaves alone what the user stopped by hand. ---
+HEAL_FILE = "/home/saif/.dashboard_heal.json"
+HEAL_DEFAULTS = {"services": True, "disk": True, "battery": True, "battery_warn": 40, "battery_off": 15}
+# unit -> (label, also start it when it merely stopped). Others are started
+# only after a crash ("failed"), never after a normal stop.
+HEAL_UNITS = {
+    "pihole-FTL": ("Pi-hole DNS", True),
+    "unbound": ("DNS resolver", True),
+    "dashboard-internet-monitor": ("Internet monitor", True),
+    "dashboard-watchdog": ("Watchdog", True),
+    "tailscaled": ("Tailscale", False),
+    "cron": ("Scheduled jobs", False),
+    "ssh": ("SSH", False),
+    "smbd": ("File sharing", False),
+    "nginx": ("Web server", False),
+    "mysql": ("Database", False),
+    "risk-api": ("Risk API", False),
+    "openvpn-server@server": ("VPN server", False),
+    "jellyfin": ("Jellyfin", False),
+    "filebrowser": ("File Browser", False),
+}
+HEAL_TICK = 60
+HEAL_CONFIRM = 2             # ticks in a row, so a normal restart is not "broken"
+HEAL_TRIES = 3               # per service and hour
+HEAL_DISK_PCT = 85
+HEAL_LOG_DAYS = 30
+HEAL_WAKE_SECONDS = 2 * 3600
+_HEAL = {"down": {}, "tries": {}, "gave_up": set(), "disk_at": 0.0, "bat_warned": False, "bat_low": 0}
+_HEAL_LOCK = threading.Lock()
+
+def heal_settings():
+    saved = _load_json(HEAL_FILE, {})
+    st = {k: saved.get(k, d) for k, d in HEAL_DEFAULTS.items()}
+    return st
+
+def save_heal_settings(data):
+    with _HEAL_LOCK:
+        saved = _load_json(HEAL_FILE, {})
+        for k in ("services", "disk", "battery"):
+            if k in data:
+                saved[k] = bool(data[k])
+        for k, lo, hi in (("battery_off", 5, 40), ("battery_warn", 10, 90)):
+            if k in data and _inum(data[k]) is not None:
+                saved[k] = max(lo, min(hi, _inum(data[k])))
+        st = {**HEAL_DEFAULTS, **saved}
+        saved["battery_warn"] = max(st["battery_warn"], st["battery_off"] + 5)
+        _save_json(HEAL_FILE, saved)
+    return heal_settings()
+
+def unit_states(units):
+    """unit -> (ActiveState, LoadState)."""
+    try:
+        out = subprocess.run(["systemctl", "show", "-p", "Id,ActiveState,LoadState", *units],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    rows = [dict(l.split("=", 1) for l in b.splitlines() if "=" in l) for b in out.strip().split("\n\n")]
+    return {u: (r.get("ActiveState", ""), r.get("LoadState", "")) for u, r in zip(units, rows)} if len(rows) == len(units) else {}
+
+def _updating():
+    """Updates stop services on purpose; nothing is repaired meanwhile."""
+    if _job_running(OS_UPDATE_UNIT) or _job_running(PIHOLE_UPDATE_UNIT):
+        return True
+    try:
+        return subprocess.run(["pgrep", "-f", r"pihole.* -(up|r)( |$)|/usr/bin/(dpkg|unattended-upgrade)( |$)"],
+                              capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+def heal_services(now=None):
+    now = now or time.time()
+    states = unit_states(list(HEAL_UNITS))
+    stopped = _load_json(HEAL_FILE, {}).get("stopped", [])
+    for unit, (label, always) in HEAL_UNITS.items():
+        active, load = states.get(unit, ("", ""))
+        if active == "active":
+            _HEAL["down"].pop(unit, None)
+            _HEAL["gave_up"].discard(unit)
+            if unit in stopped and not recent_manual(f"svc:{unit}"):
+                note_service_stop(unit, "start")     # started again some other way
+            continue
+        broken = load == "loaded" and (active == "failed" or (always and active == "inactive"))
+        by_hand = unit in stopped or recent_manual(f"svc:{unit}")
+        if not broken or by_hand:
+            _HEAL["down"].pop(unit, None)
+            continue
+        _HEAL["down"][unit] = _HEAL["down"].get(unit, 0) + 1
+        if _HEAL["down"][unit] < HEAL_CONFIRM or unit in _HEAL["gave_up"] or _updating():
+            continue
+        tries = [t for t in _HEAL["tries"].get(unit, []) if now - t < 3600]
+        if len(tries) >= HEAL_TRIES:
+            _HEAL["gave_up"].add(unit)
+            log_event("heal", f"Could not repair {label}", f"Tried {HEAL_TRIES} times in one hour", level="critical", unit=unit)
+            continue
+        _HEAL["tries"][unit] = tries + [now]
+        try:
+            subprocess.run(["sudo", "-n", "systemctl", "reset-failed", unit], capture_output=True, timeout=10)
+            subprocess.run(["sudo", "-n", "systemctl", "start", unit], capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        time.sleep(4)
+        if unit_states([unit]).get(unit, ("",))[0] == "active":
+            _HEAL["down"].pop(unit, None)
+            log_event("heal", f"Repaired: {label}", "It had stopped, the server started it again", level="warn", unit=unit)
+
+def heal_disk(auto=True):
+    """Frees downloaded package files, logs older than HEAL_LOG_DAYS and expired
+    temporary files. Returns the bytes freed."""
+    before = shutil.disk_usage("/").free
+    for cmd in (["apt-get", "clean"], ["journalctl", f"--vacuum-time={HEAL_LOG_DAYS}d"], ["systemd-tmpfiles", "--clean"]):
+        try:
+            subprocess.run(["sudo", "-n", *cmd], capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    freed = max(0, shutil.disk_usage("/").free - before)
+    log_event("heal", "Freed disk space", f"{freed / 1e9:.1f} GB freed, the disk is now {disk()}% full", auto=auto)
+    return freed
+
+def _power_off():
+    # The laptop does not switch on by itself when power returns, so its clock
+    # is set to wake it; with the battery still low it just shuts down again.
+    # Not below 8%: each start costs charge, and running flat is what hurts.
+    if (_battery() or 0) >= 8:
+        subprocess.run(["sudo", "-n", "rtcwake", "-m", "no", "-s", str(HEAL_WAKE_SECONDS)], capture_output=True, timeout=15)
+    subprocess.run(["sudo", "-n", "systemctl", "poweroff"], capture_output=True, timeout=30)
+
+def heal_battery(st):
+    pct = _battery()
+    if _ac_online() is not False or pct is None:
+        _HEAL["bat_warned"], _HEAL["bat_low"] = False, 0
+        return
+    if pct <= st["battery_off"]:
+        _HEAL["bat_low"] += 1
+        if _HEAL["bat_low"] == 1:
+            log_event("heal", f"Battery {pct}%: shutting down in 1 minute", "Plug in the charger to stop it", level="critical")
+        else:
+            log_event("heal", "Server shut down safely", f"Battery at {pct}%", level="critical")
+            time.sleep(8)      # lets the notification leave
+            _power_off()
+    elif pct <= st["battery_warn"] and not _HEAL["bat_warned"]:
+        _HEAL["bat_warned"] = True
+        log_event("heal", f"Server battery {pct}%", f"No power. It shuts down safely at {st['battery_off']}%", level="warn")
+
+def heal_tick():
+    st = heal_settings()
+    if st["battery"]:
+        heal_battery(st)
+    if st["services"]:
+        heal_services()
+    if st["disk"] and disk() >= HEAL_DISK_PCT and time.time() - _HEAL["disk_at"] > 86400:
+        _HEAL["disk_at"] = time.time()
+        heal_disk()
+
+def heal_loop():
+    time.sleep(90)
+    while True:
+        try:
+            heal_tick()
+        except Exception as exc:  # never let the loop die
+            print(f"self-repair: {exc}", flush=True)
+        time.sleep(HEAL_TICK)
+
+def note_service_stop(unit, action):
+    """Remembers what was stopped by hand, so self-repair leaves it stopped."""
+    unit = unit.removesuffix(".service")
+    with _HEAL_LOCK:
+        saved = _load_json(HEAL_FILE, {})
+        stopped = [u for u in saved.get("stopped", []) if u != unit] + ([unit] if action == "stop" else [])
+        if stopped != saved.get("stopped", []):
+            saved["stopped"] = stopped
+            _save_json(HEAL_FILE, saved)
+
+def _failed_units():
+    try:
+        out = subprocess.run(["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [l.split()[0] for l in out.splitlines() if l.strip()]
+
+def heal_payload():
+    states = unit_states(list(HEAL_UNITS))
+    stopped = _load_json(HEAL_FILE, {}).get("stopped", [])
+    def state(u):
+        active, _ = states.get(u, ("", ""))
+        return "running" if active == "active" else "by_hand" if u in stopped else "failed" if active == "failed" else "stopped"
+    units = [{"unit": u, "label": label, "state": state(u), "watched": always or state(u) == "running"}
+             for u, (label, always) in HEAL_UNITS.items() if states.get(u, ("", ""))[1] == "loaded"]
+    known = {f"{u}.service" for u in HEAL_UNITS}
+    rows = [e for e in reversed(_load_json(EVENTS_FILE, [])) if e.get("kind") == "heal"]
+    return {"ok": True, "settings": heal_settings(), "units": units, "other_failed": [u for u in _failed_units() if u not in known],
+            "disk": disk(), "battery": _battery(), "ac": _ac_online(), "events": rows[:20]}
+
+@app.route("/api/v1/heal", methods=["GET", "POST"])
+def api_heal():
+    if request.method == "POST":
+        save_heal_settings(_api_json())
+    return jsonify(heal_payload())
+
+@app.route("/api/v1/heal/clean", methods=["POST"])
+def api_heal_clean():
+    return jsonify({"freed": heal_disk(auto=False), **heal_payload()})
+
 SUMMARY_FILE = "/home/saif/.dashboard_summary.json"
 SUMMARY_HOUR = 22
 
@@ -8201,4 +8998,6 @@ if __name__ == "__main__":
     threading.Thread(target=sound_loop, name="sound", daemon=True).start()
     threading.Thread(target=power_loop, name="power", daemon=True).start()
     threading.Thread(target=summary_loop, name="summary", daemon=True).start()
+    threading.Thread(target=doctor_loop, name="doctor", daemon=True).start()
+    threading.Thread(target=heal_loop, name="heal", daemon=True).start()
     app.run(host="0.0.0.0", port=8088, threaded=True)
