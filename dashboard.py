@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v14.5"
+VERSION = "v14.6"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -865,6 +865,7 @@ def log_event(kind, title, detail="", level="info", **extra):
         rows = [r for r in rows if r.get("t", 0) >= cutoff][-EVENTS_KEEP:]
         _save_json(EVENTS_FILE, rows)
     push_event_async(event)
+    telegram_event_async(event)
     return event
 
 def list_events(since=0, limit=100, kinds=None):
@@ -1270,6 +1271,8 @@ def watch_tick(n=0):
         "temperature", f"Server hot: {t}°C" if v else f"Server temperature normal: {t}°C", level="warn" if v else "info"))
     if ROUTER_URL and ROUTER_USER and ROUTER_PASSWORD and n % WATCH_DEVICES_EVERY == 0:
         router_devices(fresh=True)
+    if _TG_QUEUE:
+        telegram_retry_tick()
 
 def _group_event(name, on):
     auto = not recent_manual("groups")
@@ -3965,6 +3968,15 @@ HTML = '''
         .ev-notify summary { cursor:pointer; font-weight:600; }
         .ev-nrow { display:flex; gap:8px; align-items:center; padding:5px 0; }
         .ev-notify hr { border:none; border-top:1px dashed var(--border, rgba(0,0,0,0.1)); margin:6px 0; }
+        .tg-card { border:1px solid var(--border, rgba(0,0,0,0.1)); border-radius:10px; padding:10px; margin:8px 0; }
+        .tg-head { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+        .tg-head b { font-size:14px; }
+        .tg-id { font-family:monospace; opacity:.7; }
+        .tg-err { color:#d03b3b; margin:6px 0; }
+        .tg-cats { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:0 12px; margin-top:6px; }
+        .tg-form { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:8px 0; }
+        .tg-form input[type=text] { padding:7px 9px; border-radius:8px; border:1px solid var(--border, rgba(0,0,0,0.2)); background:transparent; color:inherit; min-width:0; flex:1 1 160px; }
+        .tg-btns { display:flex; gap:6px; margin-inline-start:auto; }
         .ev-dot { width:9px; height:9px; border-radius:50%; margin-top:5px; flex:none; background:#16b67a; }
         .ev-dot.warn { background:#f5a524; } .ev-dot.critical { background:#ef4565; }
         .ev-t { font-weight:700; color:var(--text); } .ev-d { color:var(--text-muted); font-size:12px; }
@@ -4117,6 +4129,49 @@ function rebootAction(name, question) {
     fetch('/action/' + name, {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
         .then(r => r.json()).then(j => alert(j.message || j.error || 'Done'))
         .catch(() => alert('Could not reach the server, so nothing was restarted. Check the Event Log.'));
+}
+let _tg = null;
+function tgCall(path, body) {
+    const opts = body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {};
+    return fetch('/api/telegram' + path, opts).then(r => r.json()).then(j => { if (j.recipients) { _tg = j; tgDraw(); } return j; });
+}
+function loadTelegram() { tgCall('').catch(() => { document.getElementById('tg_status').textContent = 'Could not load the Telegram list.'; }); }
+function tgDraw() {
+    const j = _tg, st = document.getElementById('tg_status'), box = document.getElementById('tg_list');
+    if (!j || !box) return;
+    st.innerHTML = j.configured ? (j.bot ? `Bot: <b>@${rtEsc(j.bot)}</b>` : '')
+        : '<span class="tg-err">Telegram is not set up on the server: TELEGRAM_BOT_TOKEN is missing in dashboard.env.</span>';
+    box.innerHTML = j.recipients.length ? j.recipients.map(r => `<div class="tg-card">
+        <div class="tg-head"><label class="ev-nrow"><input type="checkbox" ${r.on ? 'checked' : ''} onchange="tgCall('', {id: '${rtEsc(r.id)}', on: this.checked})" aria-label="Send to ${rtEsc(r.name)}"></label>
+            <b>${rtEsc(r.name)}</b><span class="tg-id">${rtEsc(r.chat_id)}</span>
+            <span class="tg-btns"><button type="button" class="ip-copy" onclick="tgTest('${rtEsc(r.id)}', this)">Send test message</button>
+            <button type="button" class="ip-copy" onclick="tgDelete('${rtEsc(r.id)}', '${rtEsc(r.name)}')">Remove</button></span></div>
+        ${r.on ? '' : '<div class="ip-note"><b>Paused: nothing is sent to this person.</b></div>'}
+        ${r.error ? `<div class="tg-err">${rtEsc(r.error)}</div>` : ''}
+        ${r.waiting ? `<div class="ip-note">${r.waiting} waiting for the internet to come back</div>` : ''}
+        ${r.cats.length ? '' : '<div class="ip-note">Nothing ticked yet, so nothing is sent.</div>'}
+        <div class="tg-cats">${j.categories.map(c => `<label class="ev-nrow"><input type="checkbox" ${r.cats.includes(c.key) ? 'checked' : ''} onchange="tgCats('${rtEsc(r.id)}', this)" value="${rtEsc(c.key)}"> ${rtEsc(c.label)}</label>`).join('')}</div>
+    </div>`).join('') : '<div class="ip-note">No one yet.</div>';
+}
+function tgCats(id, el) {
+    const cats = [...el.closest('.tg-cats').querySelectorAll('input:checked')].map(x => x.value);
+    tgCall('', {id, cats}).then(j => { if (j.error) alert(j.error); }).catch(() => alert('Not saved: the server did not answer.'));
+}
+function tgAdd(f) {
+    tgCall('', {name: f.name.value, chat_id: f.chat_id.value}).then(j => {
+        if (j.error) { alert(j.error); return; }
+        f.reset();
+    }).catch(() => alert('Not added: the server did not answer.'));
+}
+function tgDelete(id, name) {
+    if (!confirm(`Stop Telegram notifications to ${name} and remove them from the list?`)) return;
+    tgCall('/delete', {id}).then(j => { if (j.error) alert(j.error); }).catch(() => alert('Not removed: the server did not answer.'));
+}
+function tgTest(id, btn) {
+    btn.disabled = true; const old = btn.textContent; btn.textContent = 'Sending…';
+    tgCall('/test', {id}).then(j => { btn.textContent = j.sent ? 'Sent' : old; if (!j.sent) alert(j.error || 'Not sent.'); })
+        .catch(() => { btn.textContent = old; alert('Not sent: the server did not answer.'); })
+        .finally(() => { btn.disabled = false; setTimeout(() => { btn.textContent = old; }, 2500); });
 }
 function loadNotifyRules(save) {
     const box = document.getElementById('ev_notify_list');
@@ -4321,6 +4376,18 @@ function copyIp(btn) {
                 <summary>Phone notifications (إشعارات الموبايل)</summary>
                 <div class="ip-note">The app sends a notification only for what is ticked here. It checks about every 15 minutes.</div>
                 <div id="ev_notify_list"></div>
+            </details>
+            <details class="ev-notify" id="tg_notify" ontoggle="if(this.open) loadTelegram()">
+                <summary>Telegram (تلكرام)</summary>
+                <div class="ip-note">Notifications only, to the people listed here: each gets just the kinds ticked for them and cannot control anything. They first open the bot in Telegram and press Start.</div>
+                <div id="tg_status" class="ip-note"></div>
+                <div id="tg_list"></div>
+                <form class="tg-form" onsubmit="tgAdd(this); return false;">
+                    <input type="text" name="name" maxlength="40" placeholder="Name, like Mom's iPhone" aria-label="Name" required>
+                    <input type="text" name="chat_id" inputmode="numeric" maxlength="17" placeholder="Chat ID, like 123456789" aria-label="Telegram chat ID" required>
+                    <button type="submit" class="ip-copy">Add person</button>
+                </form>
+                <div class="ip-note">To find a chat ID, that person sends any message to @userinfobot in Telegram; it answers with the number.</div>
             </details>
         </section>
 
@@ -7481,6 +7548,403 @@ def api_push_test():
     sent, errors = push_send({"type": "test", "title": "Test notification", "detail": "Notifications reach this phone.", "t": int(time.time())},
                              tokens=[token] if token else None)
     return jsonify({"ok": sent > 0, "sent": sent, "error": "; ".join(errors) if errors and not sent else None})
+
+# --- Telegram: plain notifications to people chosen on the dashboard or in
+#     the app (name + chat ID + which kinds of events). Send only: the bot's
+#     command scripts answer only their own allowed chats, so a chat added
+#     here gets messages and nothing else. The bot token stays in
+#     dashboard.env (TELEGRAM_BOT_TOKEN), never in this file or the API. ---
+TELEGRAM_FILE = "/home/saif/.dashboard_telegram.json"
+TELEGRAM_AR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telegram_ar.json")
+TELEGRAM_MAX = 10
+TELEGRAM_RETRY_HOURS = 6     # messages that failed while the internet was down
+TELEGRAM_QUEUE_MAX = 60
+_TG_LOCK = threading.Lock()
+_TG_QUEUE = []               # [chat_id, text, time, recipient id]
+_TG_BOT = {"name": "", "t": 0}
+CHAT_ID_RE = re.compile(r"-?\d{5,16}")
+
+def telegram_token():
+    tok = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    return tok if re.fullmatch(r"\d{5,12}:[A-Za-z0-9_-]{30,64}", tok) else ""
+
+def _tg_load():
+    rows = _load_json(TELEGRAM_FILE, [])
+    cats = {k for k, _, _, _ in NOTIFY_CATEGORIES}
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, dict) and CHAT_ID_RE.fullmatch(str(r.get("chat_id", ""))):
+            r["cats"] = [c for c in r.get("cats", []) if c in cats]
+            out.append(r)
+    return out
+
+def telegram_recipients():
+    return _tg_load()
+
+def _tg_clean_name(name):
+    name = re.sub(r"[\x00-\x1f\x7f]", "", str(name or "")).strip()[:40]
+    if not name:
+        raise ValueError("Write a name.")
+    return name
+
+def telegram_save(data):
+    """Add (no id) or change a recipient. Returns the saved row."""
+    data = data if isinstance(data, dict) else {}
+    cats = {k for k, _, _, _ in NOTIFY_CATEGORIES}
+    with _TG_LOCK:
+        rows = _tg_load()
+        rid = str(data.get("id") or "")
+        row = next((r for r in rows if r.get("id") == rid), None) if rid else None
+        if rid and row is None:
+            raise LookupError("This recipient no longer exists.")
+        if row is None:
+            if len(rows) >= TELEGRAM_MAX:
+                raise ValueError(f"At most {TELEGRAM_MAX} Telegram recipients.")
+            row = {"id": secrets.token_hex(4), "added": int(time.time()), "on": True, "cats": []}
+            rows.append(row)
+            if "chat_id" not in data or "name" not in data:
+                rows.pop()
+                raise ValueError("Write a name and a chat ID.")
+        if "name" in data:
+            row["name"] = _tg_clean_name(data["name"])
+        if "chat_id" in data:
+            cid = str(data["chat_id"]).strip().replace(" ", "")
+            if not CHAT_ID_RE.fullmatch(cid):
+                raise ValueError("The chat ID is a number, like 123456789 (groups start with -).")
+            if any(r is not row and r.get("chat_id") == cid for r in rows):
+                raise ValueError("This chat ID is already in the list.")
+            if row.get("chat_id") != cid:
+                row.pop("error", None)
+            row["chat_id"] = cid
+        if "cats" in data and isinstance(data["cats"], list):
+            row["cats"] = [k for k, _, _, _ in NOTIFY_CATEGORIES if k in set(map(str, data["cats"])) & cats]
+        if "on" in data:
+            row["on"] = bool(data["on"])
+        _save_json(TELEGRAM_FILE, rows)
+    return dict(row)
+
+def telegram_delete(rid):
+    with _TG_LOCK:
+        rows = _tg_load()
+        left = [r for r in rows if r.get("id") != str(rid or "")]
+        if len(left) == len(rows):
+            raise LookupError("This recipient no longer exists.")
+        _save_json(TELEGRAM_FILE, left)
+        _TG_QUEUE[:] = [q for q in _TG_QUEUE if q[3] != str(rid)]
+
+def _tg_mark(rid, error):
+    with _TG_LOCK:
+        rows = _tg_load()
+        for r in rows:
+            if r.get("id") == rid:
+                if error:
+                    r["error"] = error
+                else:
+                    r.pop("error", None)
+                    r["last_ok"] = int(time.time())
+        _save_json(TELEGRAM_FILE, rows)
+
+def _tg_error_text(code, desc):
+    d = (desc or "").lower()
+    if "chat not found" in d or "user not found" in d:
+        return "Chat not found: open the bot from that Telegram account and press Start."
+    if "blocked by the user" in d or "deactivated" in d:
+        return "This person blocked the bot. They must open it and press Start again."
+    if code == 401:
+        return "The bot token on the server is wrong."
+    return f"Telegram refused the message ({code}): {desc}"[:200]
+
+def telegram_send(chat_id, text):
+    """(True, "") or (False, reason). reason "offline" means retry later."""
+    tok = telegram_token()
+    if not tok:
+        return False, "Telegram is not set up on the server (TELEGRAM_BOT_TOKEN)."
+    body = urlencode({"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": "true"}).encode()
+    try:
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/sendMessage", data=body, timeout=15) as r:
+            ok = json.loads(r.read()).get("ok")
+        return (True, "") if ok else (False, "Telegram did not accept the message.")
+    except urllib.error.HTTPError as exc:
+        try:
+            desc = json.loads(exc.read()).get("description", "")
+        except ValueError:
+            desc = ""
+        if exc.code == 429 or exc.code >= 500:
+            return False, "offline"
+        return False, _tg_error_text(exc.code, desc)
+    except (OSError, ValueError):
+        return False, "offline"   # no internet: kept and sent when it is back
+
+def telegram_bot_name():
+    """@name of the bot, so the dashboard can say which bot to open."""
+    tok = telegram_token()
+    if not tok:
+        return ""
+    if _TG_BOT["name"] or time.time() - _TG_BOT["t"] < 600:
+        return _TG_BOT["name"]
+    _TG_BOT["t"] = time.time()
+    try:
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/getMe", timeout=8) as r:
+            _TG_BOT["name"] = json.loads(r.read()).get("result", {}).get("username", "") or ""
+    except (OSError, ValueError):
+        pass
+    return _TG_BOT["name"]
+
+# Arabic wording, the same as the app's (lib/events.dart). Captured text in
+# {tN} is looked up in telegram_ar.json (sound names, family roles…).
+_TG_RULES = [(re.compile(a), b) for a, b in [
+    (r'^Still on the generator\?$', '⚡ بعدها الكهرباء مولدة؟'),
+    (r'^Internet is slow$', 'الإنترنت ضعيف'),
+    (r'^Repaired: (.+)$', '🔧 انصلحت: {t1}'),
+    (r'^Could not repair (.+)$', 'ما كدر السيرفر يصلح: {t1}'),
+    (r'^Freed disk space$', '🧹 السيرفر فرّغ مساحة'),
+    (r'^Server battery (\d+)%$', '🔋 بطارية السيرفر {1}%'),
+    (r'^Battery (\d+)%: shutting down in 1 minute$', '🔋 البطارية {1}%: السيرفر راح يطفي بعد دقيقة'),
+    (r'^Server shut down safely$', 'السيرفر طفى بأمان'),
+    (r'^Today at home$', '🏠 ملخص اليوم'),
+    (r'^Power source: National grid$', '⚡ الكهرباء هسه: وطنية'),
+    (r'^Power source: Generator$', '⚡ الكهرباء هسه: مولدة'),
+    (r'^Fire alarm sound · (.+) dB$', '🔥 صوت إنذار حريق بالبيت ({1} dB)'),
+    (r'^Loud voice: (.+) · (.+) dB for (\d+) s$', 'صوت عالي: {t1} ({2} dB لمدة {3} ثانية)'),
+    (r'^Loud sound: (.+) · (.+) dB for (\d+) s$', 'صوت عالي بالبيت: {t1} ({2} dB لمدة {3} ثانية)'),
+    (r'^Loud sound: (.+) dB for (\d+) s$', 'صوت عالي بالبيت: {1} dB لمدة {2} ثانية'),
+    (r'^Sound alert settings changed$', 'تغيّرت إعدادات تنبيه الصوت'),
+    (r'^Router restarting$', 'الراوتر دا يسوي ريستارت'),
+    (r'^Reboot requested$', 'انطلب ريستارت'),
+    (r'^Router reboot failed$', 'ريستارت الراوتر فشل'),
+    (r'^Router did not restart$', 'الراوتر ما سوى ريستارت'),
+    (r'^Server rebooting$', 'السيرفر دا يسوي ريستارت'),
+    (r'^YouTube blocked$', 'اليوتيوب انحظر'),
+    (r'^YouTube unblocked$', 'اليوتيوب انفتح'),
+    (r'^Pi-hole blocking on$', 'حجب Pi-hole اشتغل'),
+    (r'^Pi-hole blocking off$', 'حجب Pi-hole انطفى'),
+    (r'^(.+) turned on$', '{1} اشتغل'),
+    (r'^(.+) turned off$', '{1} انطفى'),
+    (r'^New device joined: (.+)$', 'جهاز جديد دخل على الشبكة: {1}'),
+    (r'^(.+) blocked by schedule$', '{1} انحظر حسب الجدول'),
+    (r'^(.+) unblocked, schedule ended$', '{1} انفك حظره، انتهى وقت الجدول'),
+    (r'^Schedule could not block (.+)$', 'الجدول ما كدر يحظر {1}'),
+    (r'^Schedule could not unblock (.+)$', 'الجدول ما كدر يفك حظر {1}'),
+    (r'^Schedule "(.+)" created$', 'انضاف جدول "{1}"'),
+    (r'^Fiber signal weak: Rx (.+)$', 'إشارة الفايبر ضعيفة: Rx {1}'),
+    (r'^Fiber link down$', 'انقطع خط الفايبر'),
+    (r'^Fiber back to normal: Rx (.+)$', 'الفايبر رجع طبيعي: Rx {1}'),
+    (r'^Internet is down$', 'الإنترنت مقطوع'),
+    (r'^Internet is back$', 'الإنترنت رجع'),
+    (r'^Disk (\d+)% full$', 'الهارد ممتلئ {1}%'),
+    (r'^Disk back to (\d+)%$', 'الهارد رجع إلى {1}%'),
+    (r'^Server hot: (.+)$', 'السيرفر حار: {1}'),
+    (r'^Server temperature normal: (.+)$', 'حرارة السيرفر طبيعية: {1}'),
+    (r'^Server started$', 'السيرفر اشتغل (إعادة تشغيل)'),
+    (r'^Dashboard (\S+) started$', 'الداشبورد {1} اشتغل'),
+    (r'^Wake-on-LAN sent to (.+)$', 'انرسل أمر التشغيل (Wake-on-LAN) إلى {1}'),
+    (r'^(.+) is running$', '{1} شغّال'),
+    (r'^(.+) stopped$', '{1} وكف'),
+    (r'^(.+) unblocked$', '{1} انفك حظره'),
+    (r'^(.+) blocked$', '{1} انحظر'),
+]]
+_TG_AR = {"d": None}
+
+def _tg_ar(s):
+    if _TG_AR["d"] is None:
+        _TG_AR["d"] = _load_json(TELEGRAM_AR_FILE, {})
+    return _TG_AR["d"].get(s, s)
+
+def _tg_bidi(s):
+    return f"⁨{s}⁩" if s else s
+
+def _tg_duration(h, m):
+    def unit(n, one, two, few):
+        return one if n == 1 else two if n == 2 else f"{n} {few if n <= 10 else one}"
+    return " و".join(([unit(h, "ساعة", "ساعتين", "ساعات")] if h > 0 else []) +
+                     ([unit(m, "دقيقة", "دقيقتين", "دقايق")] if m > 0 else []))
+
+def _tg_times(n):
+    return "مرة" if n == 1 else "مرتين" if n == 2 else f"{n} {'مرات' if n <= 10 else 'مرة'}"
+
+def tg_event_title(title):
+    for rx, ar in _TG_RULES:
+        m = rx.match(title)
+        if m:
+            out = ar
+            for i, g in enumerate(m.groups(), 1):
+                out = out.replace(f"{{t{i}}}", _tg_bidi(_tg_ar(g or ""))).replace(f"{{{i}}}", _tg_bidi(g or ""))
+            return out
+    return _tg_ar(title)
+
+def _tg_hm(m, a=1):
+    return int(m.group(a) or 0), int(m.group(a + 1) or 0)
+
+def _tg_summary_part(p):
+    m = re.match(r'^(National grid|Generator) (?:(\d+) h)? ?(?:(\d+) min)?$', p)
+    if m:
+        return f"{'مولدة' if m.group(1) == 'Generator' else 'وطنية'}: {_tg_duration(*_tg_hm(m, 2))}"
+    m = re.match(r'^(Download|Upload) ([\d.]+ GB)$', p)
+    if m:
+        return f"{'داونلود' if m.group(1) == 'Download' else 'ابلود'}: {_tg_bidi(m.group(2))}"
+    m = re.match(r'^Busiest device: (.+)$', p)
+    if m:
+        return f"أكثر جهاز نشاطاً: {_tg_bidi(m.group(1))}"
+    m = re.match(r'^Loudest: (.+), (\d+) times$', p)
+    if m:
+        return f"أعلى صوت: {_tg_ar(m.group(1))} ({_tg_times(int(m.group(2)))})"
+    return p
+
+def _tg_repair_part(p):
+    m = re.match(r'^Down for (?:(\d+) h)? ?(?:(\d+) min)?$', p)
+    if m:
+        return f"بقى مقطوع {_tg_duration(*_tg_hm(m))}"
+    m = re.match(r'^Tried (\d+) times in one hour$', p)
+    if m:
+        return f"حاول {_tg_times(int(m.group(1)))} خلال ساعة"
+    m = re.match(r'^([\d.]+ GB) freed, the disk is now (\d+)% full$', p)
+    if m:
+        return f"تفرّغت {_tg_bidi(m.group(1))}، والهارد هسه ممتلئ {m.group(2)}%"
+    m = re.match(r'^Battery at (\d+)%$', p)
+    if m:
+        return f"البطارية وصلت {m.group(1)}%"
+    m = re.match(r'^No power\. It shuts down safely at (\d+)%$', p)
+    if m:
+        return f"الكهرباء مقطوعة. يطفي بأمان إذا وصلت {m.group(1)}%"
+    return _tg_ar(p)
+
+def tg_event_detail(e):
+    d = str(e.get("detail") or "")
+    kind = e.get("kind")
+    if kind == "summary":
+        return "\n".join(_tg_summary_part(p) for p in d.split(" · ") if p)
+    if kind in ("internet", "heal"):
+        return "\n".join(_tg_repair_part(p) for p in d.split(" · ") if p)
+    m = re.match(r'^Pi-hole group (.+)$', d)
+    m2 = re.match(r'^(National grid|Generator) ran for (?:(\d+) h)? ?(?:(\d+) min)?$', d)
+    m3 = re.match(r'^Paused for (\d+) min$', d)
+    if m:
+        return f"مجموعة Pi-hole: {_tg_bidi(m.group(1))}"
+    if m2:
+        return f"{'المولدة اشتغلت' if m2.group(1) == 'Generator' else 'الوطنية بقت'} {_tg_duration(*_tg_hm(m2, 2))}"
+    if m3:
+        return f"متوقف {m3.group(1)} دقيقة"
+    return _tg_ar(d)
+
+def telegram_event_text(e):
+    t = datetime.fromtimestamp(e.get("t") or time.time())
+    when = f"{t.strftime('%I:%M').lstrip('0')} {'ص' if t.hour < 12 else 'م'} · {t.strftime('%d/%m')}"
+    lines = [tg_event_title(str(e.get("title") or ""))]
+    detail = tg_event_detail(e)
+    if detail:
+        lines.append(detail)
+    lines.append(f"🕒 {_tg_bidi(when)} — داشبورد البيت")
+    return "\n".join(lines)
+
+def telegram_wants(row, e, rules=None):
+    """Same rules as the phone, but the kinds come from this recipient."""
+    if not row.get("on", True):
+        return False
+    kind = e.get("kind")
+    if kind == "server" and str(e.get("title", "")).startswith("Dashboard"):
+        return False
+    cat = next((k for k, kinds, _, _ in NOTIFY_CATEGORIES if kind in kinds), None)
+    if not cat or cat not in row.get("cats", []):
+        return False
+    if e.get("auto") is False and not (rules or notify_rules())["manual"]:
+        return False
+    return True
+
+def telegram_event_async(event):
+    if not telegram_token():
+        return
+    rows = [r for r in telegram_recipients() if telegram_wants(r, event)]
+    if rows:
+        threading.Thread(target=_tg_deliver, args=(rows, telegram_event_text(event)),
+                         name="telegram", daemon=True).start()
+
+def _tg_deliver(rows, text, at=None):
+    for r in rows:
+        ok, err = telegram_send(r["chat_id"], text)
+        if ok:
+            _tg_mark(r["id"], "")
+        elif err == "offline":
+            with _TG_LOCK:
+                _TG_QUEUE.append([r["chat_id"], text, at or time.time(), r["id"]])
+                del _TG_QUEUE[:-TELEGRAM_QUEUE_MAX]
+        else:
+            _tg_mark(r["id"], err)
+
+def telegram_retry_tick():
+    """Send what waited for the internet, oldest first, with a note."""
+    with _TG_LOCK:
+        now = time.time()
+        _TG_QUEUE[:] = [q for q in _TG_QUEUE if now - q[2] < TELEGRAM_RETRY_HOURS * 3600]
+        waiting = list(_TG_QUEUE)
+    for q in waiting:
+        ok, err = telegram_send(q[0], q[1] + "\n(وصلت متأخرة: النت كان مقطوع)")
+        if err == "offline":
+            return
+        with _TG_LOCK:
+            if q in _TG_QUEUE:
+                _TG_QUEUE.remove(q)
+        _tg_mark(q[3], "" if ok else err)
+
+def telegram_payload():
+    rows = telegram_recipients()
+    waiting = {}
+    with _TG_LOCK:
+        for q in _TG_QUEUE:
+            waiting[q[3]] = waiting.get(q[3], 0) + 1
+    return {"ok": True, "configured": bool(telegram_token()), "bot": telegram_bot_name(), "max": TELEGRAM_MAX,
+            "categories": [{"key": k, "label": label} for k, _, label, _ in NOTIFY_CATEGORIES],
+            "recipients": [{"id": r["id"], "name": r.get("name", ""), "chat_id": r["chat_id"], "on": r.get("on", True),
+                            "cats": r.get("cats", []), "error": r.get("error", ""), "last_ok": r.get("last_ok"),
+                            "waiting": waiting.get(r["id"], 0)} for r in rows]}
+
+def telegram_test(rid):
+    row = next((r for r in telegram_recipients() if r.get("id") == str(rid or "")), None)
+    if row is None:
+        raise LookupError("This recipient no longer exists.")
+    ok, err = telegram_send(row["chat_id"], f"✅ رسالة تجربة من داشبورد البيت\nأهلاً {row.get('name', '')}، الإشعارات راح توصلك هنا.")
+    if ok or err != "offline":
+        _tg_mark(row["id"], "" if ok else err)
+    return ok, ("The server has no internet right now. Try again later." if err == "offline" else err)
+
+def _telegram_api(action):
+    data = request.get_json(silent=True) or {}
+    try:
+        if action == "save":
+            telegram_save(data)
+        elif action == "delete":
+            telegram_delete(data.get("id"))
+        elif action == "test":
+            ok, err = telegram_test(data.get("id"))
+            return jsonify(dict(telegram_payload(), sent=ok, error=err or None)), (200 if ok else 502)
+    except LookupError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify(telegram_payload())
+
+@app.route("/api/v1/telegram", methods=["GET", "POST"])
+def api_v1_telegram():
+    return _telegram_api("save") if request.method == "POST" else jsonify(telegram_payload())
+
+@app.route("/api/v1/telegram/<action>", methods=["POST"])
+def api_v1_telegram_action(action):
+    if action not in ("delete", "test"):
+        return jsonify({"ok": False, "error": "Unknown action."}), 404
+    return _telegram_api(action)
+
+@app.route("/api/telegram", methods=["GET", "POST"])
+def web_telegram():
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    return _telegram_api("save") if request.method == "POST" else jsonify(telegram_payload())
+
+@app.route("/api/telegram/<action>", methods=["POST"])
+def web_telegram_action(action):
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    if action not in ("delete", "test"):
+        return jsonify({"ok": False, "error": "Unknown action."}), 404
+    return _telegram_api(action)
 
 # --- Sound alerts: the server's own microphone. Only the LEVEL is computed,
 #     once per second, in memory; no audio is ever stored or sent. A level
