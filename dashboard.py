@@ -1,5 +1,5 @@
 
-from flask import Flask, request, redirect, session, render_template_string, jsonify
+from flask import Flask, request, redirect, session, render_template_string, jsonify, send_file, abort
 import os, subprocess, socket, re, json, secrets, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar, http.client
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, quote
@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v14.8"
+VERSION = "v14.9"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -4577,7 +4577,7 @@ function copyIp(btn) {
                     <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;">
                         <div class="health-value" id="snd_now" style="font-variant-numeric:tabular-nums;">&#8226;&#8226;&#8226;</div>
                         <div id="snd_vs" style="font-weight:700;font-size:13px;"></div>
-                        <div style="margin-left:auto;font-size:12px;color:var(--text-muted);">Threshold <b id="snd_thr">&#8212;</b> &#183; level only, no audio is recorded</div>
+                        <div style="margin-left:auto;font-size:12px;color:var(--text-muted);">Threshold <b id="snd_thr">&#8212;</b> &#183; level only; short clips of non-human sounds are kept so you can play them back, voices never are</div>
                     </div>
                     <div class="health-label" style="margin-top:10px;">Last 2 minutes (live, every second)</div>
                     <canvas id="snd_live" style="width:100%;height:110px;display:block;margin-top:6px;"></canvas>
@@ -6133,13 +6133,16 @@ function copyIp(btn) {
                     const t = new Date(e.t*1000), hh = t12d(t);
                     const v = VC[e.group] || VC.other;
                     const name = e.group === 'other' && e.label ? e.label : v[0];
-                    return '<div style="display:flex;gap:10px;padding:5px 0;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums;">'
+                    return '<div style="display:flex;gap:10px;align-items:center;padding:5px 0;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums;">'
                         + '<span style="width:44px;color:var(--text-muted);">'+hh+'</span>'
                         + '<span style="width:150px;font-weight:700;color:'+v[2]+';">'+name+'</span>'
-                        + '<span>'+e.db+' dB · '+e.secs+' s'+(e.pitch ? ' · '+e.pitch+' Hz' : '')+'</span></div>';
+                        + '<span>'+e.db+' dB · '+e.secs+' s'+(e.pitch ? ' · '+e.pitch+' Hz' : '')+'</span>'
+                        + (e.clip ? '<button title="Play the real sound" style="margin-left:auto;cursor:pointer;border:1px solid var(--border);background:transparent;color:var(--text);border-radius:8px;padding:1px 9px;" onclick="playClip('+e.clip+')">&#9654;</button>' : '')
+                        + '</div>';
                 }).join('') : '<div style="color:var(--text-muted);">Nothing above the threshold yet today.</div>';
             }catch(e){}
         }
+        function playClip(id){ try{ new Audio('/api/v1/sound/clip/'+id).play().catch(function(){}); }catch(e){} }
         setInterval(pollVoices, 30000); pollVoices();
         function pwTime(ts){
             const t = new Date(ts*1000), now = new Date();
@@ -8215,6 +8218,11 @@ def _sound_apply_boost(steps):
 #     worked out, then only [time, seconds, loudest dB, pitch Hz, group]
 #     is kept. Pitch overlaps when people shout, so the limits are editable. ---
 VOICE_FILE = "/home/saif/.dashboard_voices.json"
+# Short clips of non-human loud sounds (never voices), so the app can play
+# back what a mystery sound actually was. Kept local, pruned by age and count.
+SOUND_CLIP_DIR = "/home/saif/.dashboard_sound_clips"
+SOUND_CLIP_DAYS = 30
+SOUND_CLIP_MAX = 500
 VOICE_GROUPS = ("man", "woman", "child", "other")
 _VOICE = {"buf": bytearray(), "loudest": -99.0, "start": 0, "quiet": 0, "secs": 0}
 _VOICE_LOCK = threading.Lock()
@@ -8387,11 +8395,61 @@ def classify_sound(raw, st):
     out.update(group="other", sound="unknown", label=top[0] or "Unknown sound", score=round(top[1], 2))
     return out
 
+def _prune_sound_clips():
+    """Keep the clip folder bounded: drop clips older than SOUND_CLIP_DAYS,
+    then keep only the newest SOUND_CLIP_MAX."""
+    try:
+        files = [f for f in os.listdir(SOUND_CLIP_DIR) if f.endswith(".wav")]
+    except OSError:
+        return
+    cutoff = time.time() - SOUND_CLIP_DAYS * 86400
+    stamped = []
+    for f in files:
+        try:
+            ts = int(f[:-4])
+        except ValueError:
+            continue
+        if ts < cutoff:
+            try:
+                os.remove(os.path.join(SOUND_CLIP_DIR, f))
+            except OSError:
+                pass
+        else:
+            stamped.append((ts, f))
+    stamped.sort()
+    for _, f in stamped[:-SOUND_CLIP_MAX]:
+        try:
+            os.remove(os.path.join(SOUND_CLIP_DIR, f))
+        except OSError:
+            pass
+
+def _save_sound_clip(raw, start):
+    """Save a non-human loud stretch as a small WAV and return its id (the
+    filename stem), or None. Voices are never passed here."""
+    import wave
+    try:
+        os.makedirs(SOUND_CLIP_DIR, exist_ok=True)
+        cid = str(int(start))
+        with wave.open(os.path.join(SOUND_CLIP_DIR, cid + ".wav"), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SOUND_RATE)
+            w.writeframes(raw)
+        _prune_sound_clips()
+        return cid
+    except (OSError, wave.Error) as exc:
+        print("sound clip save failed:", exc, flush=True)
+        return None
+
 def _voice_finish(raw, start, secs, loudest):
     try:
         c = classify_sound(raw, sound_settings())
+        # Record the real clip only for non-human sounds the user can't place;
+        # family voices (and room tone / silence) are never saved.
+        human = c["group"] in ("man", "woman", "child") or c["sound"] in ("voice", "crying")
+        clip = None if human or c["label"] in NOISE_LABELS else _save_sound_clip(raw, start)
         rec = [int(start), int(secs), round(loudest, 1), c["pitch"], c["group"], c["share"],
-               c["sound"], c["label"], c["score"]]
+               c["sound"], c["label"], c["score"], clip]
         # A fire alarm is never held back by the wait between alerts.
         if c["sound"] == "fire_alarm" and time.time() - _SOUND.get("last_fire", 0) > 120:
             _SOUND["last_fire"] = time.time()
@@ -8470,7 +8528,17 @@ def voices_payload(days=7):
             "ai": os.path.exists(os.path.join(SOUND_AI_DIR, "yamnet.tflite")),
             "events": [{"t": x[0], "secs": x[1], "db": x[2], "pitch": x[3], "group": x[4],
                         "sound": x[6] if len(x) > 6 else "", "label": x[7] if len(x) > 7 else "",
-                        "score": x[8] if len(x) > 8 else None} for x in reversed(today)][:200]}
+                        "score": x[8] if len(x) > 8 else None,
+                        "clip": x[9] if len(x) > 9 else None} for x in reversed(today)][:200]}
+
+@app.route("/api/v1/sound/clip/<cid>")
+def api_sound_clip(cid):
+    if not re.fullmatch(r"\d{1,12}", cid or ""):
+        return abort(404)
+    path = os.path.join(SOUND_CLIP_DIR, cid + ".wav")
+    if not os.path.exists(path):
+        return abort(404)
+    return send_file(path, mimetype="audio/wav", conditional=True)
 
 @app.route("/api/v1/voices")
 def api_voices():
