@@ -50,7 +50,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v14.6"
+VERSION = "v14.7"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -895,6 +895,7 @@ NOTIFY_CATEGORIES = [   # key, event kinds, label, on by default
     ("system", {"disk", "temperature", "server", "router"}, "Disk, temperature and reboots", True),
     ("sound", {"sound"}, "Loud sound at home (server microphone)", True),
     ("power", {"power"}, "Power source changes (national grid or generator)", True),
+    ("genbal", {"genbal"}, "Generator balance: ask for the reading after the national grid returns", True),
     ("summary", {"summary"}, "Daily summary at 10 PM", True),
     ("heal", {"heal"}, "Self-repair: services, disk and battery", True),
 ]
@@ -4443,6 +4444,86 @@ function copyIp(btn) {
             </div>
         </section>
 
+        <!-- Generator balance: the prepaid meter, read after each cut period -->
+        <section class="section" id="genbal_section">
+            <div class="health-grid" style="grid-template-columns:1fr;">
+                <div class="health-card gb-card" style="--bar-color:#f59e0b;">
+                    <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+                        <div style="font-size:30px;" aria-hidden="true">&#9981;</div>
+                        <div style="flex:1;min-width:180px;">
+                            <div class="health-label">Generator balance</div>
+                            <div class="health-value" id="gb_bal">&#8226;&#8226;&#8226;</div>
+                            <div id="gb_sub" style="font-size:12px;color:var(--text-muted);"></div>
+                        </div>
+                    </div>
+                    <div id="gb_setup" style="display:none;border-top:1px solid var(--border);margin-top:12px;padding-top:12px;">
+                        <p style="font-size:13px;margin:0 0 8px;">Enter the balance on the generator meter now to start tracking.</p>
+                        <div class="gb-row"><label>Opening balance <input id="gb_open0" inputmode="decimal" autocomplete="off"></label>
+                        <button type="button" class="gb-btn gb-primary" onclick="gbStart()">Start tracking</button></div>
+                    </div>
+                    <div id="gb_main" style="display:none;">
+                        <div id="gb_pending" class="gb-note" role="status"></div>
+                        <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:12px;">
+                            <div class="health-label" style="margin-bottom:6px;">Enter the balance after a cut period</div>
+                            <div class="gb-row">
+                                <label>Period <select id="gb_key" onchange="_gbDirty=false;gbPick()"></select></label>
+                                <label>Current balance <input id="gb_end" inputmode="decimal" autocomplete="off" oninput="_gbDirty=true;gbLive()"></label>
+                                <label>Added balance <input id="gb_added" inputmode="decimal" autocomplete="off" placeholder="0" oninput="_gbDirty=true;gbLive()"></label>
+                                <label>Note <input id="gb_note" maxlength="120" autocomplete="off" oninput="_gbDirty=true"></label>
+                            </div>
+                            <div id="gb_start" style="font-size:12px;color:var(--text-muted);margin-top:6px;"></div>
+                            <div id="gb_live" style="font-size:13px;margin-top:2px;font-variant-numeric:tabular-nums;"></div>
+                            <div class="gb-row" style="margin-top:8px;">
+                                <button type="button" class="gb-btn gb-primary" onclick="gbSave(false)">Save balance</button>
+                                <button type="button" class="gb-btn" onclick="gbSave(true)">No generator in this period</button>
+                            </div>
+                            <div class="gb-row" style="margin-top:12px;">
+                                <label>Top up the meter <input id="gb_topup" inputmode="decimal" autocomplete="off" placeholder="Amount"></label>
+                                <button type="button" class="gb-btn" onclick="gbTopup()">Add balance</button>
+                            </div>
+                            <div id="gb_msg" role="status" aria-live="polite" style="font-size:13px;margin-top:6px;"></div>
+                        </div>
+                        <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:12px;">
+                            <div id="gb_tiles" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;"></div>
+                            <div class="health-label" style="margin:14px 0 6px;">Spent per day, last 31 days</div>
+                            <div id="gb_days"></div>
+                            <div class="health-label" style="margin:14px 0 6px;">Spent per month</div>
+                            <div style="overflow-x:auto;"><table class="gb-table" id="gb_months"></table></div>
+                            <details style="margin-top:12px;">
+                                <summary style="cursor:pointer;font-weight:700;">Periods (last 60)</summary>
+                                <div style="overflow-x:auto;margin-top:8px;"><table class="gb-table" id="gb_rows"></table></div>
+                            </details>
+                            <details style="margin-top:8px;">
+                                <summary style="cursor:pointer;font-weight:700;">Tracking settings</summary>
+                                <div class="gb-row" style="margin-top:8px;">
+                                    <label>Opening balance <input id="gb_open" inputmode="decimal" autocomplete="off"></label>
+                                    <label>From day <input id="gb_day" type="date"></label>
+                                    <label>Balance per kWh <input id="gb_price" inputmode="decimal" autocomplete="off"></label>
+                                    <label>Cut periods <input id="gb_slots" autocomplete="off" placeholder="04:00-06:00, 11:00-14:00, 18:00-21:00"></label>
+                                    <button type="button" class="gb-btn" onclick="gbSettings()">Save settings</button>
+                                </div>
+                                <p style="font-size:12px;color:var(--text-muted);margin:6px 0 0;">The balance is asked for 15 minutes after the national grid comes back. A period with no generator at all is set to 0 by itself.</p>
+                            </details>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+        <style>
+            .gb-row { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; }
+            .gb-row label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--text-muted); }
+            .gb-row input, .gb-row select { padding:8px 10px; border-radius:10px; border:1px solid var(--border); background:transparent; color:inherit; font:inherit; font-size:14px; min-width:130px; }
+            .gb-row select { min-width:240px; }
+            .gb-row select option { color:#111; }
+            .gb-btn { padding:8px 14px; border-radius:10px; border:1px solid var(--border); background:transparent; color:inherit; cursor:pointer; font-weight:700; }
+            .gb-primary { background:#f59e0b; border-color:#f59e0b; color:#fff; }
+            .gb-note:not(:empty) { margin-top:12px; padding:10px 12px; border-radius:10px; background:rgba(245,158,11,0.12); font-size:13px; }
+            .gb-table { width:100%; border-collapse:collapse; font-size:13px; font-variant-numeric:tabular-nums; }
+            .gb-table th, .gb-table td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); white-space:nowrap; }
+            .gb-table th { font-size:12px; color:var(--text-muted); font-weight:600; }
+            .gb-table td.n, .gb-table th.n { text-align:right; }
+        </style>
+
         <!-- Internet doctor: where the fault is; restarts the router only on a click -->
         <section class="section" id="doctor_section">
             <div class="health-grid" style="grid-template-columns:1fr;">
@@ -6095,6 +6176,106 @@ function copyIp(btn) {
             }catch(e){}
         }
         setInterval(pollPower, 5000); pollPower();
+        // Generator balance
+        let _gb = null, _gbDirty = false;
+        const GB_STATUS = {done: 'Entered', off: 'No generator', pending: 'Waiting for the balance', now: 'Cut period now', upcoming: 'Next'};
+        function gbFmt(x){ return x == null ? '—' : Number(x).toLocaleString('en-US', {maximumFractionDigits: 3}); }
+        function gbNum(s){ return Number(String(s).replace(/[٠-٩]/g, c => c.charCodeAt(0) - 0x660).replace(/[٬,]/g, '').replace(/٫/g, '.').trim()); }
+        function gbDay(day, opts){ return new Date(day + 'T00:00').toLocaleDateString('en-GB', opts || {weekday: 'short', day: 'numeric', month: 'short'}); }
+        function gbPeriod(r){ return gbDay(r.day) + ' · ' + r.from + '–' + r.to; }
+        function gbMsg(t, err){ const m = document.getElementById('gb_msg'); m.textContent = t || ''; m.style.color = err ? '#dc2626' : 'var(--text-muted)'; }
+        function gbCall(path, body){
+            const opts = body ? {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {cache: 'no-store', credentials: 'same-origin'};
+            return fetch('/api/genbal' + path, opts).then(r => r.json()).then(j => { if (j.ok) { _gb = j; gbDraw(); } return j; });
+        }
+        function gbTile(label, value, sub){ return '<div style="border:1px solid var(--border);border-radius:12px;padding:10px 12px;font-variant-numeric:tabular-nums;"><div style="font-size:12px;color:var(--text-muted);">' + label + '</div><div style="font-size:18px;font-weight:800;margin-top:2px;">' + value + '</div><div style="font-size:12px;color:var(--text-muted);">' + (sub || '') + '</div></div>'; }
+        function gbDraw(){
+            const j = _gb; if (!j) return;
+            document.getElementById('gb_setup').style.display = j.configured ? 'none' : '';
+            document.getElementById('gb_main').style.display = j.configured ? '' : 'none';
+            if (!j.configured) { document.getElementById('gb_bal').textContent = 'Not set up'; document.getElementById('gb_sub').textContent = ''; return; }
+            document.getElementById('gb_bal').textContent = gbFmt(j.balance);
+            document.getElementById('gb_sub').textContent = [gbFmt(j.balance_kwh) + ' kWh', j.days_left != null ? 'enough for about ' + Math.floor(j.days_left) + ' days at ' + gbFmt(Math.round(j.avg_day)) + ' a day' : ''].filter(Boolean).join(' · ');
+            const n = j.pending.length;
+            document.getElementById('gb_pending').innerHTML = n ? '<b>' + (n === 1 ? '1 period is' : n + ' periods are') + ' waiting for the balance:</b> ' + j.pending.slice(0, 3).map(r => rtEsc(gbPeriod(r))).join(', ') + (n > 3 ? '…' : '') : '';
+            const sel = document.getElementById('gb_key'), keep = sel.value;
+            const opts = j.rows.filter(r => r.status !== 'upcoming').slice(0, 30);
+            sel.innerHTML = opts.map(r => '<option value="' + rtEsc(r.key) + '">' + rtEsc(gbPeriod(r)) + ' — ' + GB_STATUS[r.status] + '</option>').join('');
+            sel.value = keep && opts.some(r => r.key === keep) ? keep : ((j.pending[0] || j.current || opts[0] || {}).key || '');
+            if (!_gbDirty) gbPick();
+            const t = j.today, m = j.month;
+            document.getElementById('gb_tiles').innerHTML = gbTile('Spent today', gbFmt(t.spent), gbFmt(t.kwh) + ' kWh')
+                + gbTile('Spent this month', gbFmt(m.spent), gbFmt(m.kwh) + ' kWh · ' + gbFmt(Math.round(m.avg_day)) + ' a day')
+                + gbTile('Added this month', gbFmt(m.added), '')
+                + gbTile('Average a day', gbFmt(Math.round(j.avg_day)), 'last 14 full days');
+            const max = Math.max(1, ...j.days.map(d => d.spent));
+            document.getElementById('gb_days').innerHTML = j.days.slice().reverse().map(d => '<div style="display:flex;align-items:center;gap:10px;font-size:12px;padding:2px 0;font-variant-numeric:tabular-nums;">'
+                + '<span style="width:86px;color:var(--text-muted);">' + gbDay(d.day) + '</span>'
+                + '<span style="position:relative;flex:1;height:12px;border-radius:4px;overflow:hidden;background:rgba(128,128,128,0.15);"><span style="position:absolute;top:0;bottom:0;left:0;width:' + (d.spent / max * 100) + '%;background:#f59e0b;"></span></span>'
+                + '<span style="width:150px;text-align:right;"><b>' + gbFmt(d.spent) + '</b> · ' + gbFmt(d.kwh) + ' kWh' + (d.pending ? ' · <span title="A period is waiting for the balance">&#9203;</span>' : '') + '</span></div>').join('');
+            document.getElementById('gb_months').innerHTML = '<tr><th>Month</th><th class="n">Spent</th><th class="n">kWh</th><th class="n">Average a day</th><th class="n">Added</th><th class="n">Days</th></tr>'
+                + j.months.slice().reverse().map(x => '<tr><td>' + gbDay(x.month + '-01', {month: 'long', year: 'numeric'}) + '</td><td class="n"><b>' + gbFmt(x.spent) + '</b></td><td class="n">' + gbFmt(x.kwh) + '</td><td class="n">' + gbFmt(Math.round(x.avg_day)) + '</td><td class="n">' + gbFmt(x.added) + '</td><td class="n">' + x.days + '</td></tr>').join('');
+            document.getElementById('gb_rows').innerHTML = '<tr><th>Period</th><th class="n">Start</th><th class="n">End</th><th class="n">Spent</th><th class="n">kWh</th><th class="n">Added</th><th>Status</th><th>Note</th><th></th></tr>'
+                + j.rows.map(r => '<tr><td>' + rtEsc(gbPeriod(r)) + '</td><td class="n">' + gbFmt(r.start) + '</td><td class="n">' + gbFmt(r.end) + '</td><td class="n"><b>' + gbFmt(r.spent) + '</b></td><td class="n">' + (r.spent == null ? '—' : gbFmt(Math.round(r.spent / j.price * 100) / 100)) + '</td><td class="n">' + (r.added ? gbFmt(r.added) : '') + '</td><td>' + GB_STATUS[r.status] + (r.how === 'auto' ? ' (by itself)' : '') + (r.covers ? ' · includes ' + r.covers + ' earlier' : '') + '</td><td>' + rtEsc(r.note) + '</td><td>' + (r.status === 'upcoming' ? '' : '<button type="button" class="gb-btn" style="padding:4px 10px;" data-k="' + rtEsc(r.key) + '" onclick="gbEdit(this.dataset.k)">Edit</button>') + '</td></tr>').join('');
+            const ae = document.activeElement;
+            if (!ae || !ae.id || !['gb_open', 'gb_day', 'gb_price', 'gb_slots'].includes(ae.id)) {
+                document.getElementById('gb_open').value = j.opening;
+                document.getElementById('gb_day').value = j.start_day;
+                document.getElementById('gb_price').value = j.price;
+                document.getElementById('gb_slots').value = j.slots.map(s => s.from + '-' + s.to).join(', ');
+            }
+        }
+        function gbRow(){ return ((_gb && _gb.rows) || []).find(x => x.key === document.getElementById('gb_key').value); }
+        function gbPick(){
+            const r = gbRow();
+            document.getElementById('gb_start').textContent = r ? 'Balance before this period: ' + gbFmt(r.start - r.added) + (r.covers ? ' · also covers ' + r.covers + ' earlier period(s) with no reading' : '') : '';
+            document.getElementById('gb_end').value = r && r.status === 'done' ? r.end : '';
+            document.getElementById('gb_added').value = r && r.added ? r.added : '';
+            document.getElementById('gb_note').value = r ? (r.note || '') : '';
+            gbLive();
+        }
+        function gbLive(){
+            const r = gbRow(), out = document.getElementById('gb_live');
+            const endS = document.getElementById('gb_end').value, addS = document.getElementById('gb_added').value;
+            if (!r || !endS.trim()) { out.textContent = ''; return; }
+            const end = gbNum(endS), add = addS.trim() ? gbNum(addS) : 0;
+            if (isNaN(end) || isNaN(add)) { out.innerHTML = '<span style="color:#dc2626;">Numbers only.</span>'; return; }
+            const spent = r.start - r.added + add - end;
+            out.innerHTML = spent < -0.0005 ? '<span style="color:#dc2626;">Higher than the balance before this period. If you topped up, enter it in Added balance.</span>'
+                : 'Spent in this period: <b>' + gbFmt(Math.round(spent * 1000) / 1000) + '</b> · ' + gbFmt(Math.round(spent / _gb.price * 100) / 100) + ' kWh';
+        }
+        function gbEdit(key){ document.getElementById('gb_key').value = key; _gbDirty = false; gbPick(); document.getElementById('gb_end').focus(); }
+        async function gbSave(off){
+            const key = document.getElementById('gb_key').value; if (!key) return;
+            const body = {key: key, added: document.getElementById('gb_added').value, note: document.getElementById('gb_note').value};
+            if (off) body.off = true;
+            else {
+                body.end = document.getElementById('gb_end').value;
+                if (!body.end.trim()) { gbMsg('Enter the current balance.', true); document.getElementById('gb_end').focus(); return; }
+            }
+            const j = await gbCall('/enter', body).catch(() => ({ok: false, error: 'Could not reach the server.'}));
+            if (j.ok) { _gbDirty = false; gbPick(); }
+            gbMsg(j.ok ? (off ? 'Saved as no generator.' : 'Balance saved.') : j.error, !j.ok);
+        }
+        async function gbTopup(){
+            const el = document.getElementById('gb_topup');
+            if (!el.value.trim()) { gbMsg('Enter the amount you added.', true); el.focus(); return; }
+            const j = await gbCall('/topup', {amount: el.value}).catch(() => ({ok: false, error: 'Could not reach the server.'}));
+            if (j.ok) el.value = '';
+            gbMsg(j.ok ? 'Balance added. New balance: ' + gbFmt(j.balance) : j.error, !j.ok);
+        }
+        async function gbSettings(){
+            const slots = document.getElementById('gb_slots').value.split(',').map(s => s.trim()).filter(Boolean).map(s => { const p = s.split(/ *[-–] */); return {from: p[0] || '', to: p[1] || ''}; });
+            const j = await gbCall('/settings', {opening: document.getElementById('gb_open').value, start_day: document.getElementById('gb_day').value,
+                price: document.getElementById('gb_price').value, slots: slots}).catch(() => ({ok: false, error: 'Could not reach the server.'}));
+            gbMsg(j.ok ? 'Settings saved.' : j.error, !j.ok);
+        }
+        async function gbStart(){
+            const j = await gbCall('/settings', {opening: document.getElementById('gb_open0').value}).catch(() => ({ok: false, error: 'Could not reach the server.'}));
+            if (!j.ok) alert(j.error);
+        }
+        gbCall('').catch(() => { document.getElementById('gb_bal').textContent = 'Could not load'; });
+        setInterval(() => { if (!document.hidden) gbCall('').catch(() => {}); }, 60000);
         let docDiag = null;
         function docApply(d){
             if(!d.ok) return;
@@ -7512,7 +7693,7 @@ def push_event_async(event):
         return
     data = {"type": "event", "id": event.get("id"), "kind": event.get("kind"), "level": event.get("level"),
             "title": event.get("title"), "detail": event.get("detail", ""), "t": event.get("t"),
-            "mac": event.get("mac"), "ask": "1" if event.get("ask") else None, "since": event.get("since"), "diag": event.get("diag")}
+            "mac": event.get("mac"), "ask": "1" if event.get("ask") else None, "since": event.get("since"), "diag": event.get("diag"), "slot": event.get("slot")}
     threading.Thread(target=_push_or_note, args=(data,), name="push", daemon=True).start()
 
 def _push_or_note(data):
@@ -7704,6 +7885,7 @@ _TG_RULES = [(re.compile(a), b) for a, b in [
     (r'^Today at home$', '🏠 ملخص اليوم'),
     (r'^Power source: National grid$', '⚡ الكهرباء هسه: وطنية'),
     (r'^Power source: Generator$', '⚡ الكهرباء هسه: مولدة'),
+    (r'^Enter the generator balance$', '⛽ اكتب رصيد المولدة'),
     (r'^Fire alarm sound · (.+) dB$', '🔥 صوت إنذار حريق بالبيت ({1} dB)'),
     (r'^Loud voice: (.+) · (.+) dB for (\d+) s$', 'صوت عالي: {t1} ({2} dB لمدة {3} ثانية)'),
     (r'^Loud sound: (.+) · (.+) dB for (\d+) s$', 'صوت عالي بالبيت: {t1} ({2} dB لمدة {3} ثانية)'),
@@ -8613,6 +8795,348 @@ def power_web_api():
         return jsonify({"ok": False, "error": "login required"}), 401
     return _power_set_from_request() if request.method == "POST" else jsonify(power_payload())
 
+# --- Generator balance (prepaid meter), kept like the user's Balance Tracker
+#     sheet: the day has fixed national-grid cut periods; after each one the
+#     balance left on the generator meter is entered. Spent = start - end, and
+#     the start of a period is the end of the one before plus any top-up.
+#     The server marks a period as "no generator" (spent 0) when the power
+#     source stayed on the national grid through it, and asks for the
+#     reading 15 minutes after the national grid comes back. ---
+GENBAL_FILE = "/home/saif/.dashboard_genbal.json"
+GENBAL_SLOTS = [["04:00", "06:00"], ["11:00", "14:00"], ["18:00", "21:00"]]
+GENBAL_PRICE = 350.0          # balance per kWh, as in the sheet
+GENBAL_ASK_AFTER = 15 * 60    # ask this long after the national grid returns
+GENBAL_ASK_WITHIN = 3 * 3600  # and not later than this
+GENBAL_MIN_RUN = 5 * 60       # shorter generator runs are switch-over blinks
+GENBAL_ZERO_AFTER = 15 * 60   # a period that ended this long ago with no generator spent 0
+GENBAL_MAX = 100_000_000
+_GENBAL_LOCK = threading.Lock()
+_GB_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬", "01234567890123456789.,")
+_GB_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+def genbal_state():
+    st = _load_json(GENBAL_FILE, {})
+    st = st if isinstance(st, dict) else {}
+    st.setdefault("opening", None)
+    st.setdefault("start_day", None)
+    st.setdefault("price", GENBAL_PRICE)
+    if not isinstance(st.get("slots"), list) or not st["slots"]:
+        st["slots"] = [list(s) for s in GENBAL_SLOTS]
+    if not isinstance(st.get("rows"), dict):
+        st["rows"] = {}
+    return st
+
+def genbal_configured(st):
+    return st.get("opening") is not None and bool(st.get("start_day"))
+
+def _gb_num(value, label, empty=None):
+    if value is None or str(value).strip() == "":
+        if empty is not None:
+            return empty
+        raise ValueError(f"{label} is required.")
+    text = str(value).translate(_GB_DIGITS).replace(",", "").strip()
+    try:
+        num = float(text)
+    except ValueError:
+        raise ValueError(f"{label} must be a number.")
+    if num != num or num < 0 or num > GENBAL_MAX:
+        raise ValueError(f"{label} must be between 0 and {GENBAL_MAX:,}.")
+    return round(num, 3)
+
+def _gb_fmt(x):
+    return f"{x:,.3f}".rstrip("0").rstrip(".")
+
+def _gb_at(day, hhmm):
+    h, m = (int(p) for p in hhmm.split(":"))
+    return day.replace(hour=h, minute=m, second=0, microsecond=0).timestamp()
+
+def _gb_generator_ran(segs, t0, t1):
+    """True when the generator ran at least GENBAL_MIN_RUN between t0 and t1."""
+    ends = [x[0] for x in segs[1:]] + [time.time()]
+    run = sum(max(0, min(t1, e) - max(t0, s)) for (s, src), e in zip(segs, ends) if src == "generator")
+    return run >= GENBAL_MIN_RUN
+
+def genbal_ledger(st=None, now=None):
+    """Every period from the start day to now (and later ones that already
+    hold a top-up), oldest first, with start, end and spent worked out."""
+    st = st or genbal_state()
+    now = now or time.time()
+    if not genbal_configured(st):
+        return []
+    rows, slots, out = st["rows"], st["slots"], []
+    bal, gap = float(st["opening"]), 0
+    day = datetime.strptime(st["start_day"], "%Y-%m-%d")
+    last = max([datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)] +
+               [datetime.strptime(k.split("#")[0], "%Y-%m-%d") for k in rows if "#" in k])
+    while day <= last:
+        for i, (a, b) in enumerate(slots):
+            key = f"{day:%Y-%m-%d}#{i}"
+            r = rows.get(key) or {}
+            t0, t1 = _gb_at(day, a), _gb_at(day, b)
+            if t0 > now and not r:
+                continue
+            added = float(r.get("added") or 0)
+            start = round(bal + added, 3)
+            row = {"key": key, "day": f"{day:%Y-%m-%d}", "slot": i, "from": a, "to": b, "start": start,
+                   "end": None, "spent": None, "added": added, "note": r.get("note", ""), "how": r.get("how", ""),
+                   "covers": 0, "t0": int(t0), "t1": int(t1)}
+            if r.get("end") is not None:
+                end = float(r["end"])
+                row.update(status="done", end=end, spent=round(start - end, 3), covers=gap)
+                bal, gap = end, 0
+            elif r.get("off"):
+                row.update(status="off", end=start, spent=0.0)
+                bal = start
+            else:
+                row["status"] = "upcoming" if t0 > now else "now" if t1 > now else "pending"
+                bal = start
+                gap += row["status"] == "pending"
+            out.append(row)
+        day += timedelta(days=1)
+    return out
+
+def _gb_slot_for(st, g0, g1):
+    """The period a generator run belongs to: the one it overlaps most,
+    else the nearest one on the same days."""
+    best, best_key = None, None
+    for d in {datetime.fromtimestamp(g0).date(), datetime.fromtimestamp(g1).date()}:
+        day = datetime.combine(d, datetime.min.time())
+        for i, (a, b) in enumerate(st["slots"]):
+            t0, t1 = _gb_at(day, a), _gb_at(day, b)
+            overlap = min(g1, t1) - max(g0, t0)
+            score = overlap if overlap > 0 else -min(abs(g0 - t1), abs(g1 - t0), abs(g0 - t0))
+            if best is None or score > best:
+                best, best_key = score, f"{day:%Y-%m-%d}#{i}"
+    return best_key
+
+def genbal_tick(now=None):
+    """Once a minute: periods with no generator get spent 0, and after the
+    national grid returns the reading is asked for once."""
+    now = now or time.time()
+    with _GENBAL_LOCK:
+        st = genbal_state()
+        if not genbal_configured(st):
+            return None
+        segs = power_stretches()
+        changed = False
+        for row in genbal_ledger(st, now):
+            if (row["status"] == "pending" and row["key"] not in st["rows"] and now - row["t1"] >= GENBAL_ZERO_AFTER
+                    and now - row["t1"] < 2 * 86400 and row["t0"] >= segs[0][0]
+                    and not _gb_generator_ran(segs, row["t0"], row["t1"])):
+                st["rows"][row["key"]] = {"off": True, "how": "auto", "t": int(now)}
+                changed = True
+        ask = None
+        if len(segs) >= 2 and segs[-1][1] == "national" and segs[-2][1] == "generator":
+            g0, g1 = segs[-2][0], segs[-1][0]
+            if (g1 - g0 >= GENBAL_MIN_RUN and GENBAL_ASK_AFTER <= now - g1 <= GENBAL_ASK_WITHIN
+                    and st.get("asked") != int(g1)):
+                st["asked"] = int(g1)
+                changed = True
+                key = _gb_slot_for(st, g0, g1)
+                saved = st["rows"].get(key) or {}
+                if saved.get("end") is None and not (saved.get("off") and saved.get("how") == "manual"):
+                    if saved.get("how") == "auto":
+                        st["rows"].pop(key, None)    # the generator did run: undo the automatic 0
+                    ask = next((r for r in genbal_ledger(st, now) if r["key"] == key), None)
+        if changed:
+            _save_json(GENBAL_FILE, st)
+    if ask:
+        # The phone app translates this exact wording (lib/events.dart).
+        log_event("genbal", "Enter the generator balance",
+                  f"{ask['from']}–{ask['to']} · Balance before: {_gb_fmt(ask['start'])}",
+                  level="warn", ask=True, slot=ask["key"])
+    return ask
+
+def genbal_loop():
+    while True:
+        time.sleep(60)
+        try:
+            genbal_tick()
+        except Exception as exc:  # never let the loop die
+            print(f"generator balance: {exc}", flush=True)
+
+def _gb_public(r):
+    return {k: v for k, v in r.items() if k not in ("t0", "t1")}
+
+def genbal_payload(now=None):
+    now = now or time.time()
+    st = genbal_state()
+    base = {"ok": True, "configured": genbal_configured(st), "opening": st["opening"], "start_day": st["start_day"],
+            "price": st["price"], "slots": [{"from": a, "to": b} for a, b in st["slots"]],
+            "ask_after_min": GENBAL_ASK_AFTER // 60}
+    if not base["configured"]:
+        return base | {"balance": None, "pending": [], "rows": [], "days": [], "months": []}
+    led = genbal_ledger(st, now)
+    started = [r for r in led if r["status"] != "upcoming"]
+    balance = started[-1]["end"] if started and started[-1]["end"] is not None else (started[-1]["start"] if started else float(st["opening"]))
+    # A top-up already put on a later period is on the meter now too.
+    balance = round(balance + sum(r["added"] for r in led if r["status"] == "upcoming"), 3)
+    price = float(st["price"]) or GENBAL_PRICE
+    days, months = {}, {}
+    for r in led:
+        if r["status"] == "upcoming":
+            continue
+        d = days.setdefault(r["day"], {"day": r["day"], "spent": 0.0, "added": 0.0, "runs": 0, "pending": 0})
+        d["spent"] += r["spent"] or 0
+        d["added"] += r["added"]
+        d["runs"] += bool(r["spent"])
+        d["pending"] += r["status"] in ("pending", "now")
+    for d in days.values():
+        d["spent"], d["added"] = round(d["spent"], 3), round(d["added"], 3)
+        d["kwh"] = round(d["spent"] / price, 2)
+        m = months.setdefault(d["day"][:7], {"month": d["day"][:7], "spent": 0.0, "added": 0.0, "days": 0, "runs": 0})
+        m["spent"] += d["spent"]
+        m["added"] += d["added"]
+        m["days"] += 1
+        m["runs"] += d["runs"]
+    for m in months.values():
+        m["spent"], m["added"] = round(m["spent"], 3), round(m["added"], 3)
+        m["kwh"] = round(m["spent"] / price, 2)
+        m["avg_day"] = round(m["spent"] / max(1, m["days"]), 3)
+    day_list = sorted(days.values(), key=lambda x: x["day"])
+    today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    full = [d for d in day_list if d["day"] < today and not d["pending"]][-14:]
+    avg = round(sum(d["spent"] for d in full) / len(full), 3) if full else 0.0
+    return base | {
+        "balance": balance, "balance_kwh": round(balance / price, 2),
+        "avg_day": avg, "days_left": round(balance / avg, 1) if avg > 0 else None,
+        "current": next((_gb_public(r) for r in reversed(started) if r["status"] == "now"), None),
+        "pending": [_gb_public(r) for r in reversed(started) if r["status"] == "pending"][:12],
+        "rows": [_gb_public(r) for r in reversed(led)][:60],
+        "today": days.get(today) or {"day": today, "spent": 0.0, "added": 0.0, "runs": 0, "pending": 0, "kwh": 0.0},
+        "month": months.get(today[:7]) or {"month": today[:7], "spent": 0.0, "added": 0.0, "days": 0, "runs": 0, "kwh": 0.0, "avg_day": 0.0},
+        "days": day_list[-31:], "months": sorted(months.values(), key=lambda x: x["month"])[-24:]}
+
+def genbal_enter(data):
+    """Save the reading of one period (or mark it as no generator)."""
+    key = str(data.get("key") or "")
+    with _GENBAL_LOCK:
+        st = genbal_state()
+        if not genbal_configured(st):
+            raise ValueError("Set the opening balance first.")
+        row = next((r for r in genbal_ledger(st) if r["key"] == key), None)
+        if row is None:
+            raise LookupError("No such period.")
+        if row["status"] == "upcoming":
+            raise ValueError("This period has not started yet.")
+        old = st["rows"].get(key) or {}
+        added = _gb_num(data.get("added"), "Added balance", empty=0.0) if "added" in data else float(old.get("added") or 0)
+        rec = {"added": added, "note": str(data.get("note") or "").strip()[:120], "how": "manual", "t": int(time.time())}
+        if data.get("off") in (True, 1, "1", "true"):
+            rec["off"] = True
+        else:
+            end = _gb_num(data.get("end"), "Current balance")
+            if end > row["start"] - row["added"] + added + 0.0005:
+                raise ValueError("The balance is higher than at the start of this period. If you topped up, enter the amount in Added balance.")
+            rec["end"] = end
+        st["rows"][key] = rec
+        _save_json(GENBAL_FILE, st)
+    return genbal_payload()
+
+def genbal_topup(data):
+    """A top-up goes into the first period that has no reading yet (the one
+    now, or the next one), so the next reading starts from the new balance."""
+    amount = _gb_num(data.get("amount"), "Added balance")
+    if amount <= 0:
+        raise ValueError("Added balance must be more than 0.")
+    with _GENBAL_LOCK:
+        st = genbal_state()
+        if not genbal_configured(st):
+            raise ValueError("Set the opening balance first.")
+        led = genbal_ledger(st)
+        done = max([i for i, r in enumerate(led) if r["status"] == "done"], default=-1)
+        target = next((r["key"] for r in led[done + 1:] if r["status"] in ("pending", "now", "upcoming")), None)
+        if target is None:
+            now = datetime.now()
+            for k in range(0, 3):
+                day = (now + timedelta(days=k)).replace(hour=0, minute=0, second=0, microsecond=0)
+                nxt = next((f"{day:%Y-%m-%d}#{i}" for i, (a, _) in enumerate(st["slots"]) if _gb_at(day, a) > now.timestamp()), None)
+                if nxt:
+                    target = nxt
+                    break
+        rec = st["rows"].setdefault(target, {})
+        rec["added"] = round(float(rec.get("added") or 0) + amount, 3)
+        note = str(data.get("note") or "").strip()[:120]
+        if note:
+            rec["note"] = (rec.get("note", "") + " · " + note).strip(" ·")
+        rec.setdefault("how", "manual")
+        rec["t"] = int(time.time())
+        _save_json(GENBAL_FILE, st)
+    return genbal_payload()
+
+def genbal_settings(data):
+    with _GENBAL_LOCK:
+        st = genbal_state()
+        if "opening" in data:
+            st["opening"] = _gb_num(data.get("opening"), "Opening balance")
+        if "start_day" in data:
+            try:
+                day = datetime.strptime(str(data["start_day"]), "%Y-%m-%d")
+            except ValueError:
+                raise ValueError("Start day must be a date (YYYY-MM-DD).")
+            if day.date() > datetime.now().date():
+                raise ValueError("Start day cannot be in the future.")
+            st["start_day"] = f"{day:%Y-%m-%d}"
+        elif st["start_day"] is None:
+            st["start_day"] = datetime.now().strftime("%Y-%m-%d")
+        if "price" in data:
+            price = _gb_num(data.get("price"), "Balance per kWh")
+            if price <= 0:
+                raise ValueError("Balance per kWh must be more than 0.")
+            st["price"] = price
+        if "slots" in data:
+            slots = data["slots"]
+            if not isinstance(slots, list) or not 1 <= len(slots) <= 6:
+                raise ValueError("Add between 1 and 6 cut periods.")
+            clean = []
+            for s in slots:
+                a, b = (str(s.get("from", "")), str(s.get("to", ""))) if isinstance(s, dict) else (str(s[0]), str(s[1]))
+                if not _GB_TIME_RE.match(a) or not _GB_TIME_RE.match(b) or a >= b:
+                    raise ValueError("Each period needs a start and an end time (HH:MM), end after start, on the same day.")
+                clean.append([a, b])
+            clean.sort()
+            if any(clean[i][1] > clean[i + 1][0] for i in range(len(clean) - 1)):
+                raise ValueError("Cut periods must not overlap.")
+            st["slots"] = clean
+        if st["opening"] is None:
+            raise ValueError("Opening balance is required.")
+        _save_json(GENBAL_FILE, st)
+    return genbal_payload()
+
+def _genbal_route(action=None):
+    if request.method == "GET":
+        return jsonify(genbal_payload())
+    data = _api_json()
+    fn = {"enter": genbal_enter, "topup": genbal_topup, "settings": genbal_settings}.get(action or "")
+    if fn is None:
+        return jsonify({"ok": False, "error": "Unknown action."}), 404
+    try:
+        return jsonify(fn(data))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except LookupError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 404
+
+@app.route("/api/v1/genbal", methods=["GET"])
+def api_genbal():
+    return _genbal_route()
+
+@app.route("/api/v1/genbal/<action>", methods=["POST"])
+def api_genbal_action(action):
+    return _genbal_route(action)
+
+@app.route("/api/genbal", methods=["GET"])
+def genbal_web_api():
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    return _genbal_route()
+
+@app.route("/api/genbal/<action>", methods=["POST"])
+def genbal_web_action(action):
+    if not logged():
+        return jsonify({"ok": False, "error": "login required"}), 401
+    return _genbal_route(action)
+
 # --- One notification every night that sums up the day. ---
 # --- Internet doctor: finds where the fault is (router, fiber, login to the
 #     provider, provider, DNS, a busy line) when the internet stops or turns
@@ -9461,6 +9985,7 @@ if __name__ == "__main__":
     threading.Thread(target=event_watcher, name="event-watcher", daemon=True).start()
     threading.Thread(target=sound_loop, name="sound", daemon=True).start()
     threading.Thread(target=power_loop, name="power", daemon=True).start()
+    threading.Thread(target=genbal_loop, name="genbal", daemon=True).start()
     threading.Thread(target=summary_loop, name="summary", daemon=True).start()
     threading.Thread(target=doctor_loop, name="doctor", daemon=True).start()
     threading.Thread(target=heal_loop, name="heal", daemon=True).start()
