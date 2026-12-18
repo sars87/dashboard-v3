@@ -8,6 +8,18 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 app = Flask(__name__)
 
+_T12_RX = re.compile(r"(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?![\d:])")
+
+def clock12_text(s, ar=False):
+    """Every 24-hour time in a text in 12-hour form: "18:05" -> "6:05 PM"
+    ("6:05 م" in Arabic)."""
+    def one(m):
+        h = int(m.group(1))
+        return f"{h % 12 or 12}:{m.group(2)} {('ص' if h < 12 else 'م') if ar else ('AM' if h < 12 else 'PM')}"
+    return _T12_RX.sub(one, "" if s is None else str(s))
+
+app.jinja_env.filters["t12"] = clock12_text
+
 # Secrets must be supplied by the service environment; never commit credentials.
 def required_secret(name):
     value = os.environ.get(name, "").strip()
@@ -50,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v14.7"
+VERSION = "v14.8"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -3988,6 +4000,12 @@ HTML = '''
         .rt-kv span { color:var(--text); font-weight:600; word-break:break-all; font-family:"Geist Mono", ui-monospace, monospace; }
     </style>
     <script>
+// "18:05" or "2026-12-18 18:05:09" -> "6:05 PM", "2026-12-18 6:05 PM" (12-hour clock everywhere).
+function t12(s) {
+    return String(s == null ? '' : s).replace(/(^|[^0-9:])([01]?[0-9]|2[0-3]):([0-5][0-9])(:[0-5][0-9])?(?![0-9:])/g,
+        function (m, pre, h, mm) { h = +h; return pre + ((h % 12) || 12) + ':' + mm + ' ' + (h < 12 ? 'AM' : 'PM'); });
+}
+function t12d(d) { return t12(d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0')); }
 function fmtDur(sec) {
     if (sec == null) return '—';
     const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
@@ -4121,7 +4139,7 @@ function loadEvents() {
     if (!box) return;
     fetch('/api/events').then(r => r.json()).then(j => {
         const ev = (j && j.events) || [];
-        box.innerHTML = ev.length ? ev.map(e => `<div class="ev-row"><span class="ev-dot ${rtEsc(e.level)}"></span><div><div class="ev-t">${rtEsc(e.title)}</div>${e.detail ? `<div class="ev-d">${rtEsc(e.detail)}</div>` : ''}</div><span class="ev-time">${rtEsc(String(e.time || '').slice(5, 16))}</span></div>`).join('')
+        box.innerHTML = ev.length ? ev.map(e => `<div class="ev-row"><span class="ev-dot ${rtEsc(e.level)}"></span><div><div class="ev-t">${rtEsc(e.title)}</div>${e.detail ? `<div class="ev-d">${rtEsc(e.detail)}</div>` : ''}</div><span class="ev-time">${rtEsc(t12(String(e.time || '').slice(5, 16)))}</span></div>`).join('')
             : '<div class="ip-note">No events yet. Fiber, internet, service, disk and new-device changes appear here.</div>';
     }).catch(() => {});
 }
@@ -4263,7 +4281,7 @@ function copyIp(btn) {
                 </div>
                 <div class="speed-meta" id="sp_meta">
                     <span>Ping {{ spd.ping if spd is defined else 'N/A' }} ms</span>
-                    <span>{{ spd.time if spd is defined else 'Unavailable' }}</span>
+                    <span>{{ (spd.time if spd is defined else 'Unavailable')|t12 }}</span>
                 </div>
                 <button class="btn-speedtest" id="btn_speedtest" onclick="runInlineSpeedTest()">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
@@ -4921,7 +4939,7 @@ function copyIp(btn) {
                         <tbody id="query_rows">
                             {% for q in queries %}
                             <tr>
-                                <td>{{q.time}}</td>
+                                <td>{{q.time|t12}}</td>
                                 <td class="query-domain" title="{{q.domain}}">{{q.domain}}</td>
                                 <td>{{q.client}}</td>
                                 <td class="query-status {{'blocked' if q.status=='Blocked' else ''}}">{{q.status}}</td>
@@ -5025,7 +5043,7 @@ function copyIp(btn) {
                     <tbody>
                         {% for h in spdhist %}
                         <tr>
-                            <td class="t">{{h.time}}</td>
+                            <td class="t">{{h.time|t12}}</td>
                             <td class="dl">{{h.down}} <small>Mbps</small></td>
                             <td class="ul">{{h.up}} <small>Mbps</small></td>
                             <td class="pg">{{h.ping}} <small>ms</small></td>
@@ -5632,8 +5650,8 @@ function copyIp(btn) {
                         {% for outage in outages %}
                             <tr>
                                 <td><span class="status-badge {{'off' if outage.ongoing else 'on'}}">{{'مستمر' if outage.ongoing else 'مكتمل'}}</span></td>
-                                <td class="t">{{outage.started_at}}</td>
-                                <td class="t">{{outage.ended_at}}</td>
+                                <td class="t">{{outage.started_at|t12}}</td>
+                                <td class="t">{{outage.ended_at|t12}}</td>
                                 <td class="t">{{outage.duration}}</td>
                             </tr>
                         {% else %}
@@ -5715,7 +5733,7 @@ function copyIp(btn) {
             const d = new Date();
             const p = n => String(n).padStart(2,'0');
             const el = document.getElementById('clock');
-            if(el) el.textContent = p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+            if(el) el.textContent = ((d.getHours() % 12) || 12)+':'+p(d.getMinutes())+':'+p(d.getSeconds())+' '+(d.getHours() < 12 ? 'AM' : 'PM');
         }
         setInterval(tick, 1000); tick();
 
@@ -5763,7 +5781,7 @@ function copyIp(btn) {
                 document.getElementById('query_allowed').textContent = 'Not blocked' + scope + ' (24h): ' + data.summary.allowed;
                 const rows = document.getElementById('query_rows');
                 if(data.queries.length){
-                    rows.innerHTML = data.queries.map(q => '<tr><td>' + escapeHtml(q.time) + '</td>' +
+                    rows.innerHTML = data.queries.map(q => '<tr><td>' + escapeHtml(t12(q.time)) + '</td>' +
                         '<td class="query-domain" title="' + escapeHtml(q.domain) + '">' + escapeHtml(q.domain) + '</td>' +
                         '<td>' + escapeHtml(q.client) + '</td><td class="query-status ' +
                         (q.status === 'Blocked' ? 'blocked' : '') + '">' + escapeHtml(q.status) + '</td>' +
@@ -5820,7 +5838,7 @@ function copyIp(btn) {
                         const result = status.speedtest || {};
                         const newDown = escapeHtml(result.down || 'N/A') + ' <small style="font-size:12px;font-weight:500;">Mbps</small>';
                         const newUp = escapeHtml(result.up || 'N/A') + ' <small style="font-size:12px;font-weight:500;">Mbps</small>';
-                        const newMeta = '<span>Ping ' + escapeHtml(result.ping || 'N/A') + ' ms</span><span>' + escapeHtml(result.time || 'Unavailable') + '</span>';
+                        const newMeta = '<span>Ping ' + escapeHtml(result.ping || 'N/A') + ' ms</span><span>' + escapeHtml(t12(result.time || 'Unavailable')) + '</span>';
                         
                         if(!String(result.down || '').includes('N/A') && !String(result.down || '').includes('Testing') && attempts > 3) {
                             clearInterval(pollInterval);
@@ -5866,7 +5884,7 @@ function copyIp(btn) {
             }
             rows.innerHTML = outages.map(o => '<tr><td>' +
                 statusBadge(o.ongoing ? 'مستمر' : 'مكتمل') + '</td><td class="t">' +
-                escapeHtml(o.started_at) + '</td><td class="t">' + escapeHtml(o.ended_at) +
+                escapeHtml(t12(o.started_at)) + '</td><td class="t">' + escapeHtml(t12(o.ended_at)) +
                 '</td><td class="t">' + escapeHtml(o.duration) + '</td></tr>').join('');
         }
         function setMetric(id, value, suffix){
@@ -6033,7 +6051,7 @@ function copyIp(btn) {
             const X = t => padL + (t - x0)/86400*(g.w - padL);
             const ctx = g.ctx;
             for(let k = Math.ceil(x0/10800)*10800; k <= now; k += 10800){
-                const d = new Date(k*1000), lbl = String(d.getHours()).padStart(2,'0') + ':00';
+                const d = new Date(k*1000), lbl = ((d.getHours() % 12) || 12) + (d.getHours() < 12 ? ' AM' : ' PM');
                 ctx.fillText(lbl, Math.min(g.w-30, X(k)-15), g.h-3);
             }
             const pts = _sndDay.filter(p => p[0] >= x0);
@@ -6085,7 +6103,7 @@ function copyIp(btn) {
                 if(!best || Math.abs(best[0]+30-t) > 600){ _sndDayHover = null; document.getElementById('snd_day_hover').textContent = ''; drawSndDay(); return; }
                 _sndDayHover = best;
                 const d = new Date(best[0]*1000);
-                document.getElementById('snd_day_hover').textContent = String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0') + '  loudest ' + best[1] + ' dB · average ' + best[2] + ' dB';
+                document.getElementById('snd_day_hover').textContent = t12d(d) + '  loudest ' + best[1] + ' dB · average ' + best[2] + ' dB';
                 drawSndDay();
             });
             c.addEventListener('mouseleave', () => { _sndDayHover = null; document.getElementById('snd_day_hover').textContent = ''; drawSndDay(); });
@@ -6112,7 +6130,7 @@ function copyIp(btn) {
                         + days.map(x => '<td style="text-align:center;padding:3px 6px;">'+(x.counts[g]||0)+'</td>').join('') + '</tr>').join('') + '</table>';
                 const ev = d.events || [];
                 document.getElementById('vc_list').innerHTML = ev.length ? ev.map(e => {
-                    const t = new Date(e.t*1000), hh = String(t.getHours()).padStart(2,'0')+':'+String(t.getMinutes()).padStart(2,'0');
+                    const t = new Date(e.t*1000), hh = t12d(t);
                     const v = VC[e.group] || VC.other;
                     const name = e.group === 'other' && e.label ? e.label : v[0];
                     return '<div style="display:flex;gap:10px;padding:5px 0;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums;">'
@@ -6182,7 +6200,7 @@ function copyIp(btn) {
         function gbFmt(x){ return x == null ? '—' : Number(x).toLocaleString('en-US', {maximumFractionDigits: 3}); }
         function gbNum(s){ return Number(String(s).replace(/[٠-٩]/g, c => c.charCodeAt(0) - 0x660).replace(/[٬,]/g, '').replace(/٫/g, '.').trim()); }
         function gbDay(day, opts){ return new Date(day + 'T00:00').toLocaleDateString('en-GB', opts || {weekday: 'short', day: 'numeric', month: 'short'}); }
-        function gbPeriod(r){ return gbDay(r.day) + ' · ' + r.from + '–' + r.to; }
+        function gbPeriod(r){ return gbDay(r.day) + ' · ' + t12(r.from) + '–' + t12(r.to); }
         function gbMsg(t, err){ const m = document.getElementById('gb_msg'); m.textContent = t || ''; m.style.color = err ? '#dc2626' : 'var(--text-muted)'; }
         function gbCall(path, body){
             const opts = body ? {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {cache: 'no-store', credentials: 'same-origin'};
@@ -8006,7 +8024,11 @@ def tg_event_detail(e):
         return f"{'المولدة اشتغلت' if m2.group(1) == 'Generator' else 'الوطنية بقت'} {_tg_duration(*_tg_hm(m2, 2))}"
     if m3:
         return f"متوقف {m3.group(1)} دقيقة"
-    return _tg_ar(d)
+    m4 = re.match(r'^(\d{1,2}:\d{2})[–-](\d{1,2}:\d{2}) · Balance before: (\S+)$', d)
+    if kind == "genbal" and m4:
+        span = f"{clock12_text(m4.group(1), True)}–{clock12_text(m4.group(2), True)}"
+        return f"الفترة {_tg_bidi(span)} · الرصيد قبلها: {_tg_bidi(m4.group(3))}\nافتح التطبيق واكتب الرصيد."
+    return _tg_ar(clock12_text(d, True))
 
 def telegram_event_text(e):
     t = datetime.fromtimestamp(e.get("t") or time.time())
