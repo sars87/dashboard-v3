@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v15.1"
+VERSION = "v15.2"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -9122,6 +9122,7 @@ def genbal_payload(now=None):
 def genbal_enter(data):
     """Save the reading of one period (or mark it as no generator)."""
     key = str(data.get("key") or "")
+    before = genbal_payload().get("balance")
     with _GENBAL_LOCK:
         st = genbal_state()
         if not genbal_configured(st):
@@ -9134,7 +9135,8 @@ def genbal_enter(data):
         old = st["rows"].get(key) or {}
         added = _gb_num(data.get("added"), "Added balance", empty=0.0) if "added" in data else float(old.get("added") or 0)
         rec = {"added": added, "note": str(data.get("note") or "").strip()[:120], "how": "manual", "t": int(time.time())}
-        if data.get("off") in (True, 1, "1", "true"):
+        off = data.get("off") in (True, 1, "1", "true")
+        if off:
             rec["off"] = True
         else:
             end = _gb_num(data.get("end"), "Current balance")
@@ -9143,7 +9145,14 @@ def genbal_enter(data):
             rec["end"] = end
         st["rows"][key] = rec
         _save_json(GENBAL_FILE, st)
-    return genbal_payload()
+    result = genbal_payload()
+    after = result.get("balance")
+    # A record in the event log: what the balance was, and what it is now.
+    # The phone app translates this exact wording (lib/events.dart).
+    detail = (f"No generator \u00b7 balance {_gb_fmt(before)} \u2192 {_gb_fmt(after)}" if off
+              else f"Balance {_gb_fmt(before)} \u2192 {_gb_fmt(after)}")
+    log_event("genbal", "Generator balance entered", detail, level="info", auto=False)
+    return result
 
 def genbal_topup(data):
     """A top-up goes into the first period that has no reading yet (the one
