@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v15.0"
+VERSION = "v15.1"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -1380,8 +1380,16 @@ def _widget_genbal():
         g = genbal_payload()
         if not g.get("configured"):
             return {"configured": False}
-        return {"configured": True, "balance": g.get("balance"), "balance_kwh": g.get("balance_kwh"),
-                "days_left": g.get("days_left"), "pending": len(g.get("pending") or [])}
+        pend = g.get("pending") or []
+        target = pend[-1] if pend else g.get("current")  # oldest period waiting, else the one now
+        out = {"configured": True, "balance": g.get("balance"), "balance_kwh": g.get("balance_kwh"),
+               "days_left": g.get("days_left"), "pending": len(pend)}
+        if target:
+            out["entry_key"] = target.get("key")
+            out["entry_from"] = target.get("from")
+            out["entry_to"] = target.get("to")
+            out["entry_day"] = target.get("day")
+        return out
     except Exception as exc:
         print("widget genbal failed:", exc, flush=True)
         return {"configured": False}
