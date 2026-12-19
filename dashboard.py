@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v14.9"
+VERSION = "v15.0"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -1370,7 +1370,21 @@ def widget_payload():
             "rx_dbm": f.get("rx_dbm"), "rx_level": f.get("rx_level"), "fiber_online": f.get("online"),
             "today_down": usage["today"]["down"], "today_up": usage["today"]["up"],
             "devices_online": online, "last_event_id": rows[-1].get("id", 0) if rows else 0,
-            "power": {k: v for k, v in power_payload().items() if k in ("source", "label", "changed_at", "ac", "on_battery_since", "battery", "suspect")}}
+            "power": {k: v for k, v in power_payload().items() if k in ("source", "label", "changed_at", "ac", "on_battery_since", "battery", "suspect")},
+            "genbal": _widget_genbal()}
+
+def _widget_genbal():
+    """Just what the widget needs about the generator balance, or not
+    configured. Never lets a balance error break the whole widget."""
+    try:
+        g = genbal_payload()
+        if not g.get("configured"):
+            return {"configured": False}
+        return {"configured": True, "balance": g.get("balance"), "balance_kwh": g.get("balance_kwh"),
+                "days_left": g.get("days_left"), "pending": len(g.get("pending") or [])}
+    except Exception as exc:
+        print("widget genbal failed:", exc, flush=True)
+        return {"configured": False}
 
 # --- Server IP addresses (IPv4 and IPv6) ---
 # Interface name prefix -> what the address is for. Docker bridges are left out.
