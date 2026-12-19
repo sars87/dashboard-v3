@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v15.2"
+VERSION = "v15.3"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -907,7 +907,7 @@ NOTIFY_CATEGORIES = [   # key, event kinds, label, on by default
     ("system", {"disk", "temperature", "server", "router"}, "Disk, temperature and reboots", True),
     ("sound", {"sound"}, "Loud sound at home (server microphone)", True),
     ("power", {"power"}, "Power source changes (national grid or generator)", True),
-    ("genbal", {"genbal"}, "Generator balance: ask for the reading after the national grid returns", True),
+    ("genbal", {"genbal"}, "Generator balance: ask for the reading, and warn when it is running low", True),
     ("summary", {"summary"}, "Daily summary at 10 PM", True),
     ("heal", {"heal"}, "Self-repair: services, disk and battery", True),
 ]
@@ -1383,7 +1383,7 @@ def _widget_genbal():
         pend = g.get("pending") or []
         target = pend[-1] if pend else g.get("current")  # oldest period waiting, else the one now
         out = {"configured": True, "balance": g.get("balance"), "balance_kwh": g.get("balance_kwh"),
-               "days_left": g.get("days_left"), "pending": len(pend)}
+               "days_left": g.get("days_left"), "low": g.get("low", False), "pending": len(pend)}
         if target:
             out["entry_key"] = target.get("key")
             out["entry_from"] = target.get("from")
@@ -4540,9 +4540,10 @@ function copyIp(btn) {
                                     <label>From day <input id="gb_day" type="date"></label>
                                     <label>Balance per kWh <input id="gb_price" inputmode="decimal" autocomplete="off"></label>
                                     <label>Cut periods <input id="gb_slots" autocomplete="off" placeholder="04:00-06:00, 11:00-14:00, 18:00-21:00"></label>
+                                    <label>Warn when it lasts fewer than (days) <input id="gb_low" inputmode="decimal" autocomplete="off" placeholder="2"></label>
                                     <button type="button" class="gb-btn" onclick="gbSettings()">Save settings</button>
                                 </div>
-                                <p style="font-size:12px;color:var(--text-muted);margin:6px 0 0;">The balance is asked for 15 minutes after the national grid comes back. A period with no generator at all is set to 0 by itself.</p>
+                                <p style="font-size:12px;color:var(--text-muted);margin:6px 0 0;">The balance is asked for 15 minutes after the national grid comes back. A period with no generator at all is set to 0 by itself. A low-balance warning is sent once when the reading will last the set number of days or fewer (0 turns it off).</p>
                             </details>
                         </div>
                     </div>
@@ -6237,8 +6238,10 @@ function copyIp(btn) {
             document.getElementById('gb_setup').style.display = j.configured ? 'none' : '';
             document.getElementById('gb_main').style.display = j.configured ? '' : 'none';
             if (!j.configured) { document.getElementById('gb_bal').textContent = 'Not set up'; document.getElementById('gb_sub').textContent = ''; return; }
-            document.getElementById('gb_bal').textContent = gbFmt(j.balance);
-            document.getElementById('gb_sub').textContent = [gbFmt(j.balance_kwh) + ' kWh', j.days_left != null ? 'enough for about ' + Math.floor(j.days_left) + ' days at ' + gbFmt(Math.round(j.avg_day)) + ' a day' : ''].filter(Boolean).join(' · ');
+            const gbBal = document.getElementById('gb_bal');
+            gbBal.textContent = gbFmt(j.balance);
+            gbBal.style.color = j.low ? '#dc2626' : '';
+            document.getElementById('gb_sub').textContent = [gbFmt(j.balance_kwh) + ' kWh', j.days_left != null ? (j.low ? '⚠ running low: about ' : 'enough for about ') + Math.floor(j.days_left) + ' days at ' + gbFmt(Math.round(j.avg_day)) + ' a day' : ''].filter(Boolean).join(' · ');
             const n = j.pending.length;
             document.getElementById('gb_pending').innerHTML = n ? '<b>' + (n === 1 ? '1 period is' : n + ' periods are') + ' waiting for the balance:</b> ' + j.pending.slice(0, 3).map(r => rtEsc(gbPeriod(r))).join(', ') + (n > 3 ? '…' : '') : '';
             const sel = document.getElementById('gb_key'), keep = sel.value;
@@ -6261,11 +6264,12 @@ function copyIp(btn) {
             document.getElementById('gb_rows').innerHTML = '<tr><th>Period</th><th class="n">Start</th><th class="n">End</th><th class="n">Spent</th><th class="n">kWh</th><th class="n">Added</th><th>Status</th><th>Note</th><th></th></tr>'
                 + j.rows.map(r => '<tr><td>' + rtEsc(gbPeriod(r)) + '</td><td class="n">' + gbFmt(r.start) + '</td><td class="n">' + gbFmt(r.end) + '</td><td class="n"><b>' + gbFmt(r.spent) + '</b></td><td class="n">' + (r.spent == null ? '—' : gbFmt(Math.round(r.spent / j.price * 100) / 100)) + '</td><td class="n">' + (r.added ? gbFmt(r.added) : '') + '</td><td>' + GB_STATUS[r.status] + (r.how === 'auto' ? ' (by itself)' : '') + (r.covers ? ' · includes ' + r.covers + ' earlier' : '') + '</td><td>' + rtEsc(r.note) + '</td><td>' + (r.status === 'upcoming' ? '' : '<button type="button" class="gb-btn" style="padding:4px 10px;" data-k="' + rtEsc(r.key) + '" onclick="gbEdit(this.dataset.k)">Edit</button>') + '</td></tr>').join('');
             const ae = document.activeElement;
-            if (!ae || !ae.id || !['gb_open', 'gb_day', 'gb_price', 'gb_slots'].includes(ae.id)) {
+            if (!ae || !ae.id || !['gb_open', 'gb_day', 'gb_price', 'gb_slots', 'gb_low'].includes(ae.id)) {
                 document.getElementById('gb_open').value = j.opening;
                 document.getElementById('gb_day').value = j.start_day;
                 document.getElementById('gb_price').value = j.price;
                 document.getElementById('gb_slots').value = j.slots.map(s => s.from + '-' + s.to).join(', ');
+                document.getElementById('gb_low').value = j.low_days;
             }
         }
         function gbRow(){ return ((_gb && _gb.rows) || []).find(x => x.key === document.getElementById('gb_key').value); }
@@ -6310,7 +6314,7 @@ function copyIp(btn) {
         async function gbSettings(){
             const slots = document.getElementById('gb_slots').value.split(',').map(s => s.trim()).filter(Boolean).map(s => { const p = s.split(/ *[-–] */); return {from: p[0] || '', to: p[1] || ''}; });
             const j = await gbCall('/settings', {opening: document.getElementById('gb_open').value, start_day: document.getElementById('gb_day').value,
-                price: document.getElementById('gb_price').value, slots: slots}).catch(() => ({ok: false, error: 'Could not reach the server.'}));
+                price: document.getElementById('gb_price').value, slots: slots, low_days: document.getElementById('gb_low').value}).catch(() => ({ok: false, error: 'Could not reach the server.'}));
             gbMsg(j.ok ? 'Settings saved.' : j.error, !j.ok);
         }
         async function gbStart(){
@@ -8921,6 +8925,7 @@ GENBAL_ASK_AFTER = 15 * 60    # ask this long after the national grid returns
 GENBAL_ASK_WITHIN = 3 * 3600  # and not later than this
 GENBAL_MIN_RUN = 5 * 60       # shorter generator runs are switch-over blinks
 GENBAL_ZERO_AFTER = 15 * 60   # a period that ended this long ago with no generator spent 0
+GENBAL_LOW_DAYS = 2           # default: warn when the balance will last 2 days or less
 GENBAL_MAX = 100_000_000
 _GENBAL_LOCK = threading.Lock()
 _GB_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬", "01234567890123456789.,")
@@ -8932,6 +8937,8 @@ def genbal_state():
     st.setdefault("opening", None)
     st.setdefault("start_day", None)
     st.setdefault("price", GENBAL_PRICE)
+    st.setdefault("low_days", GENBAL_LOW_DAYS)   # warn when the balance will not last this many days (0 = off)
+    st.setdefault("low_warned", False)
     if not isinstance(st.get("slots"), list) or not st["slots"]:
         st["slots"] = [list(s) for s in GENBAL_SLOTS]
     if not isinstance(st.get("rows"), dict):
@@ -9057,6 +9064,25 @@ def genbal_tick(now=None):
         log_event("genbal", "Enter the generator balance",
                   f"{ask['from']}–{ask['to']} · Balance before: {_gb_fmt(ask['start'])}",
                   level="warn", ask=True, slot=ask["key"])
+    # Low balance: warn once when the reading will not last the set number of
+    # days, and re-arm after a top-up pushes it back above the line.
+    low_event = None
+    with _GENBAL_LOCK:
+        st = genbal_state()
+        if genbal_configured(st):
+            pay = genbal_payload(now)
+            if pay.get("low") and not st.get("low_warned"):
+                st["low_warned"] = True
+                _save_json(GENBAL_FILE, st)
+                low_event = (pay.get("balance"), pay.get("days_left"))
+            elif not pay.get("low") and st.get("low_warned"):
+                st["low_warned"] = False
+                _save_json(GENBAL_FILE, st)
+    if low_event:
+        bal, dl = low_event
+        log_event("genbal", "Generator balance running low",
+                  f"Balance {_gb_fmt(bal)} \u00b7 about {_gb_fmt(dl)} days left",
+                  level="warn")
     return ask
 
 def genbal_loop():
@@ -9075,7 +9101,7 @@ def genbal_payload(now=None):
     st = genbal_state()
     base = {"ok": True, "configured": genbal_configured(st), "opening": st["opening"], "start_day": st["start_day"],
             "price": st["price"], "slots": [{"from": a, "to": b} for a, b in st["slots"]],
-            "ask_after_min": GENBAL_ASK_AFTER // 60}
+            "low_days": st["low_days"], "ask_after_min": GENBAL_ASK_AFTER // 60}
     if not base["configured"]:
         return base | {"balance": None, "pending": [], "rows": [], "days": [], "months": []}
     led = genbal_ledger(st, now)
@@ -9109,9 +9135,11 @@ def genbal_payload(now=None):
     today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
     full = [d for d in day_list if d["day"] < today and not d["pending"]][-14:]
     avg = round(sum(d["spent"] for d in full) / len(full), 3) if full else 0.0
+    days_left = round(balance / avg, 1) if avg > 0 else None
     return base | {
         "balance": balance, "balance_kwh": round(balance / price, 2),
-        "avg_day": avg, "days_left": round(balance / avg, 1) if avg > 0 else None,
+        "avg_day": avg, "days_left": days_left,
+        "low": bool(st["low_days"]) and days_left is not None and days_left <= st["low_days"],
         "current": next((_gb_public(r) for r in reversed(started) if r["status"] == "now"), None),
         "pending": [_gb_public(r) for r in reversed(started) if r["status"] == "pending"][:12],
         "rows": [_gb_public(r) for r in reversed(led)][:60],
@@ -9205,6 +9233,11 @@ def genbal_settings(data):
             if price <= 0:
                 raise ValueError("Balance per kWh must be more than 0.")
             st["price"] = price
+        if "low_days" in data:
+            low = _gb_num(data.get("low_days"), "Low-balance warning (days)", empty=0.0)
+            if low > 30:
+                raise ValueError("Low-balance warning must be between 0 and 30 days.")
+            st["low_days"] = round(low, 1)
         if "slots" in data:
             slots = data["slots"]
             if not isinstance(slots, list) or not 1 <= len(slots) <= 6:
