@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v15.3"
+VERSION = "v15.4"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -9256,6 +9256,65 @@ def genbal_settings(data):
             raise ValueError("Opening balance is required.")
         _save_json(GENBAL_FILE, st)
     return genbal_payload()
+
+GENBAL_OCR_MAX_BYTES = 12 * 1024 * 1024
+_GB_MONEY_RE = re.compile(r'^\d[\d,]*\.\d{1,3}$|^\d{1,3}(?:,\d{3})+$')
+
+def _genbal_ocr(image_bytes):
+    """Read a screenshot of the residential-complex app and pull out the
+    generator balance. The generator balance is a money-formatted amount in the
+    upper part of the screen; the national balance, when present, sits above it,
+    so the lowest such amount is the generator one. Returns {} if none found."""
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+        fh.write(image_bytes)
+        path = fh.name
+    try:
+        out = subprocess.run(["tesseract", path, "stdout", "--psm", "6", "tsv"],
+                             capture_output=True, text=True, timeout=30).stdout
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    toks = []
+    for line in out.splitlines()[1:]:
+        r = line.split("\t")
+        if len(r) < 12:
+            continue
+        txt = r[11].strip()
+        if not txt:
+            continue
+        try:
+            top, h = int(r[7]), int(r[9])
+        except ValueError:
+            continue
+        toks.append((txt, top, h))
+    if not toks:
+        return {}
+    height = max((top + h for _, top, h in toks), default=0) or 1
+    cands = sorted((top, t) for t, top, h in toks if _GB_MONEY_RE.match(t) and top < height * 0.55)
+    if not cands:
+        return {}
+    return {"balance": float(cands[-1][1].replace(",", ""))}
+
+@app.route("/api/v1/genbal/ocr", methods=["POST"])
+def api_genbal_ocr():
+    # Raise the body ceiling for this one endpoint (a screenshot is well over the
+    # 64 KB global limit); every other route keeps the small, safe limit.
+    request.max_content_length = GENBAL_OCR_MAX_BYTES
+    data = request.get_data(cache=False)
+    if not data or len(data) > GENBAL_OCR_MAX_BYTES:
+        return _api_result(False, error="No image, or it is too large.")
+    try:
+        res = _genbal_ocr(data)
+    except FileNotFoundError:
+        return _api_result(False, error="OCR engine is not installed on the server.")
+    except Exception as exc:
+        print("genbal ocr failed:", exc, flush=True)
+        return _api_result(False, error="Could not read the image.")
+    if "balance" not in res:
+        return _api_result(False, error="Could not find the generator balance in the image.")
+    return _api_result(True, balance=res["balance"])
 
 def _genbal_route(action=None):
     if request.method == "GET":
