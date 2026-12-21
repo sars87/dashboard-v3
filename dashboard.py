@@ -1,6 +1,6 @@
 
 from flask import Flask, request, redirect, session, render_template_string, jsonify, send_file, abort
-import os, subprocess, socket, re, json, secrets, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar, http.client
+import os, subprocess, socket, re, json, secrets, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar, http.client, csv, io
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, quote
 from datetime import datetime, timedelta
@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v15.4"
+VERSION = "v15.5"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -4633,6 +4633,10 @@ function copyIp(btn) {
                     </div>
                     <h2 class="section-title" style="font-size:15px; margin:0;">Network Quota & Traffic Tracker</h2>
                 </div>
+                <a href="/usage" style="display:inline-flex; align-items:center; gap:6px; padding:7px 14px; border-radius:10px; border:1px solid var(--border); font-weight:700; font-size:12px; text-decoration:none; color:inherit;">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7"/><rect x="12" y="6" width="3" height="11"/><rect x="17" y="13" width="3" height="4"/></svg>
+                    Device usage (24h)
+                </a>
             </div>
             <div class="health-grid" style="grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom:14px;">
                 <div class="health-card" style="--bar-color: #06b6d4; padding:12px 14px;">
@@ -6908,11 +6912,124 @@ TERMINAL_RESULT_HTML = '''
 </html>
 '''
 
+USAGE_HTML = '''
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Device usage (24 h)</title>
+    <style>
+        @import url("https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&display=swap");
+        :root { --ink: #1b1f2a; --mute: #6b7280; --violet: #6d5dfc; --line: rgba(27,31,42,0.08); --mint: #d9f7e6; --rose: #fde2e2; }
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Manrope", system-ui, sans-serif; }
+        body {
+            background-color: #f6f4ff;
+            background-image:
+                radial-gradient(70% 60% at 10% 0%, #ffd6e8 0%, transparent 60%),
+                radial-gradient(60% 50% at 95% 10%, #cfe9ff 0%, transparent 60%),
+                radial-gradient(70% 60% at 50% 110%, #d9f7e6 0%, transparent 60%);
+            background-attachment: fixed;
+            color: var(--ink); min-height: 100vh; padding: 24px;
+        }
+        .container { max-width: 1000px; margin: auto; }
+        header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+        .back-btn, .export-btn {
+            display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px;
+            border-radius: 999px; text-decoration: none; font-weight: 800; border: 0; cursor: pointer; font-size: 14px;
+            transition: transform 0.2s ease;
+        }
+        .back-btn { background: var(--ink); color: #fff; box-shadow: 0 14px 28px -12px rgba(27,31,42,0.7); }
+        .export-btn { background: var(--violet); color: #fff; box-shadow: 0 14px 28px -12px rgba(109,93,252,0.7); }
+        .back-btn:hover, .export-btn:hover { transform: translateY(-2px); }
+        h1 { font-size: 22px; font-weight: 800; margin-bottom: 6px; }
+        .sub { color: var(--mute); font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+        .note { background: rgba(255,255,255,0.7); border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px; font-size: 13px; color: var(--mute); margin: 14px 0 18px; overflow-wrap: anywhere; }
+        .stats { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+        .stat { background: rgba(255,255,255,0.85); border: 1px solid rgba(255,255,255,0.95); border-radius: 16px; padding: 12px 18px; }
+        .stat b { font-size: 20px; font-weight: 800; display: block; }
+        .stat span { font-size: 12px; color: var(--mute); font-weight: 700; }
+        .card { background: rgba(255,255,255,0.9); border: 1px solid rgba(255,255,255,0.95); border-radius: 22px; padding: 10px; box-shadow: 0 18px 40px -22px rgba(60,40,120,0.35); overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; min-width: 640px; }
+        th, td { text-align: left; padding: 12px 14px; font-size: 14px; }
+        th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--mute); border-bottom: 2px solid var(--line); }
+        td { border-bottom: 1px solid var(--line); }
+        tr:last-child td { border-bottom: 0; }
+        .num { text-align: right; font-variant-numeric: tabular-nums; font-weight: 800; }
+        .rank { color: var(--mute); font-weight: 800; width: 34px; }
+        .dev { font-weight: 800; overflow-wrap: anywhere; }
+        .ip { font-size: 12px; color: var(--mute); font-variant-numeric: tabular-nums; }
+        .v6 { font-size: 11px; color: var(--mute); overflow-wrap: anywhere; display: block; margin-top: 2px; }
+        .blk { color: #b91c1c; }
+        .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+        .dot.on { background: #16a34a; } .dot.off { background: #cbd5e1; }
+        .empty { padding: 30px; text-align: center; color: var(--mute); font-weight: 700; }
+        @media (max-width: 560px) { body { padding: 14px; } .v6 { display: none; } }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <a class="back-btn" href="/dashboard">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>
+                Back
+            </a>
+            <a class="export-btn" href="/api/v1/usage/report.csv">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+                Export CSV
+            </a>
+        </header>
+        <h1>Device usage &middot; last 24 hours</h1>
+        <div class="sub">Updated {{ report.updated }}{% if report.router %} &middot; {{ report.router }}{% endif %}</div>
+        <div class="note">The router has no per-device byte counters, so this ranks devices by <b>DNS queries</b> (how many lookups each device made) &mdash; a reliable activity signal, not megabytes up/down.</div>
+        <div class="stats">
+            <div class="stat"><b>{{ '{:,}'.format(report.total_queries) }}</b><span>DNS queries (24 h)</span></div>
+            <div class="stat"><b>{{ '{:,}'.format(report.total_blocked) }}</b><span>Blocked</span></div>
+            <div class="stat"><b>{{ report.devices|length }}</b><span>Devices</span></div>
+        </div>
+        <div class="card">
+        {% if report.devices %}
+            <table>
+                <thead><tr>
+                    <th class="rank">#</th><th>Device</th>
+                    <th class="num">Queries</th><th class="num">Blocked</th><th>Status</th>
+                </tr></thead>
+                <tbody>
+                {% for r in report.devices %}
+                    <tr>
+                        <td class="rank">{{ loop.index }}</td>
+                        <td>
+                            <div class="dev">{{ r.name }}{% if r.is_server %} <span class="ip">(server)</span>{% endif %}</div>
+                            <div class="ip">{{ r.ipv4 or '—' }}</div>
+                            {% if r.ipv6 %}<span class="v6">{{ r.ipv6|join(' ') }}</span>{% endif %}
+                        </td>
+                        <td class="num">{{ '{:,}'.format(r.queries) }}</td>
+                        <td class="num blk">{{ '{:,}'.format(r.blocked) if r.blocked else '0' }}</td>
+                        <td><span class="dot {{ 'on' if r.online else 'off' }}"></span>{{ 'Online' if r.online else 'Offline' }}</td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        {% else %}
+            <div class="empty">No device activity to show{% if report.error %} &middot; {{ report.error }}{% endif %}.</div>
+        {% endif %}
+        </div>
+    </div>
+</body>
+</html>
+'''
+
 @app.route("/groups")
 def groups():
     if not logged():
         return redirect("/")
     return render_template_string(GROUPS_HTML, groups=pihole_groups())
+
+@app.route("/usage")
+def usage_page():
+    if not logged():
+        return redirect("/")
+    return render_template_string(USAGE_HTML, report=device_usage_report())
 
 @app.route("/action/notes/add", methods=["POST"])
 def add_note():
@@ -7533,6 +7650,60 @@ def api_outages():
 def api_cron_logs():
     res = subprocess.run("journalctl -u cron -n 60 --no-pager 2>/dev/null || grep CRON /var/log/syslog -n 50 2>/dev/null || echo 'Cron system journal logs unavailable.'", shell=True, capture_output=True, text=True)
     return jsonify({"ok": True, "logs": res.stdout.strip() or "No recent cron log entries found."})
+
+def device_usage_report():
+    """Per-device activity over the last 24 h. The router has no per-device byte
+    counters, so the signal is Pi-hole DNS query counts. Sorted most-active first."""
+    data = router_devices()
+    rows = []
+    for d in data.get("devices", []):
+        dns = d.get("dns") or {}
+        q = int(dns.get("queries") or 0)
+        b = int(dns.get("blocked") or 0)
+        rows.append({
+            "name": d.get("name") or d.get("ipv4") or d.get("mac") or "",
+            "ipv4": d.get("ipv4") or "",
+            "ipv6": d.get("ipv6") or [],
+            "mac": d.get("mac") or "",
+            "online": bool(d.get("online")),
+            "is_server": bool(d.get("is_server")),
+            "queries": q,
+            "blocked": b,
+            "allowed": max(0, q - b),
+        })
+    rows.sort(key=lambda r: (r["queries"], r["allowed"]), reverse=True)
+    return {
+        "ok": data.get("ok", True),
+        "error": data.get("error"),
+        "devices": rows,
+        "window": "24h",
+        "metric": "dns_queries",
+        "total_queries": sum(r["queries"] for r in rows),
+        "total_blocked": sum(r["blocked"] for r in rows),
+        "router": data.get("router"),
+        "updated": data.get("updated") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+def _usage_report_csv(rep):
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["Device", "IPv4", "IPv6", "DNS queries (24h)", "Blocked", "Allowed", "Online"])
+    for r in rep["devices"]:
+        w.writerow([r["name"], r["ipv4"], " ".join(r["ipv6"]), r["queries"],
+                    r["blocked"], r["allowed"], "yes" if r["online"] else "no"])
+    return out.getvalue()
+
+@app.route("/api/v1/usage/report")
+def api_usage_report():
+    return jsonify(device_usage_report())
+
+@app.route("/api/v1/usage/report.csv")
+def api_usage_report_csv():
+    rep = device_usage_report()
+    fname = f"device-usage-{datetime.now():%Y%m%d-%H%M}.csv"
+    return app.response_class(
+        _usage_report_csv(rep), mimetype="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
 @app.route("/api/v1/traffic/report")
 def api_traffic_report():
