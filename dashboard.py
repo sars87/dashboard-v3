@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v15.5"
+VERSION = "v15.6"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -1479,7 +1479,7 @@ def parse_tailscale_nodes():
     lines = out.splitlines()
     for line in lines:
         parts = line.split()
-        if len(parts) >= 4 and not line.startswith("Logged"):
+        if len(parts) >= 4 and not line.startswith(("Logged", "#")):
             # Typical format: IP DNS Host OS Status
             # e.g. 100.x.x.x hostname user linux active
             nodes.append({
@@ -2624,14 +2624,14 @@ def internet_outage_rows(limit=5):
 # ==================================================
 HTML = '''
 <!DOCTYPE html>
-<html lang="ar" dir="ltr">
+<html lang="ar" dir="rtl">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>{{version}}</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&family=IBM+Plex+Sans+Arabic:wght@500;600;700&family=Geist+Mono:wght@500;600&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Alexandria:wght@400;500;600;700&family=Geist+Mono:wght@500;600&display=swap" rel="stylesheet">
     <style>
 
         /* Aurora theme: soft pink/blue/mint mesh behind translucent white cards,
@@ -4020,6 +4020,155 @@ HTML = '''
         .rt-kv:first-child { border-top:none; }
         .rt-kv b { color:var(--text-muted); font-weight:600; min-width:96px; }
         .rt-kv span { color:var(--text); font-weight:600; word-break:break-all; font-family:"Geist Mono", ui-monospace, monospace; }
+            /* ===================== Live channels theme (v15.6) =====================
+           Dark page; the six tabs are cards that always show their live number. */
+        :root {
+            color-scheme: dark;
+            --au-ink: #f1f2f5; --au-mute: #a9aebb; --au-card: #22252d; --au-card-solid: #22252d; --au-tint: #2d3340;
+            --au-line: #363a45; --au-violet: #a8c7ff; --au-violet-2: #8db4ff; --au-violet-3: #c9dcff;
+            --au-mint: #1f3b30; --au-rose: #452a2e; --au-amber: #46331f; --au-sky: #263a55;
+            --au-shadow: none; --au-shadow-lg: none;
+            --au-font-display: "Alexandria", system-ui, sans-serif; --au-font-body: "Alexandria", system-ui, sans-serif;
+            --bg-primary: #17191f; --primary-light: #a8c7ff; --primary-glow: rgba(168, 199, 255, 0.25);
+            --success: #8fddb4; --danger: #ff9a9a; --warning: #ffb07a; --cyan: #8fd3e8;
+            --text-secondary: #c9cdd6; --border-light: #4a4f5c;
+            --nat: #a8c7ff; --gen: #ffb07a; --on-accent: #10203f;
+        }
+        html, body { background: #17191f; }
+        body { background-color: #17191f; text-align: start; }
+        body::before { display: none; }
+        h1, h2, h3, .section-title, .health-value, .service-name, .speed-value { font-weight: 600; letter-spacing: 0; }
+        .container { max-width: 1336px; padding: 16px 28px 40px; }
+        header, .service-card, .health-card, .games-card, .card, .speed-panel, .ip-col, .rt-tile, .section[style] {
+            background: var(--au-card) !important; border-color: transparent !important; border-radius: 18px !important;
+            box-shadow: none !important; backdrop-filter: none; -webkit-backdrop-filter: none;
+        }
+        .service-card:hover, .health-card:hover { transform: none; }
+        .rt-tile { border-top: 4px solid var(--au-line) !important; }
+        .rt-tile.ok { border-top-color: #8fddb4 !important; } .rt-tile.warn { border-top-color: #ffb07a !important; } .rt-tile.bad { border-top-color: #ff9a9a !important; }
+        header { background: transparent !important; padding: 0 0 14px; margin: 0; border: 0; border-radius: 0 !important; }
+        .logo-icon { width: 44px; height: 44px; border-radius: 13px; background: var(--au-tint); border: 0; box-shadow: none; }
+        .logo-icon svg { width: 24px; height: 24px; }
+        .header-info h1 { font-size: 21px; font-weight: 700; color: var(--au-ink); }
+        .version-badge, .clock { background: var(--au-tint); border: 0; font-weight: 500; }
+        .section { margin: 0; }
+        .section-header { margin-bottom: 14px; }
+        .section-title { font-size: 18px; }
+        .section-icon { background: var(--au-tint) !important; border: 0; box-shadow: none !important; }
+        .section-icon.blue, .section-icon.green, .section-icon.purple, .section-icon.orange, .section-icon.cyan, .section-icon.mesh { color: var(--nat) !important; }
+        .health-label, .rt-k { text-transform: none; letter-spacing: 0; font-size: 13px !important; font-weight: 500; }
+        .ip-if, .rt-s, .ev-time { font-size: 12px; }
+        .status-badge.on, .btn-service.on, .query-summary .allowed, .action-btn.update { background: var(--au-mint) !important; color: #9fe7c0 !important; }
+        .status-badge.off, .btn-service.off, .query-summary .blocked, .action-btn.reboot, .query-action.block, .game-count, .game-count[style] { background: var(--au-rose) !important; color: #ffadad !important; }
+        .action-btn.update.needs-reboot, .pihole-timer button { background: var(--au-amber) !important; color: #ffc398 !important; }
+        .action-btn.pihole { background: var(--au-sky); color: #bcd4ff; }
+        .action-btn.restart, .action-btn.restart[style], .btn-speedtest, .query-form button, .query-action:not(.block), button[type="submit"][style*="gradient"], .gb-primary, .ch-btn {
+            background: var(--nat) !important; color: var(--on-accent) !important;
+        }
+        .btn-speedtest svg { fill: currentColor; }
+        .btn-service { min-height: 44px; display: flex; align-items: center; justify-content: center; font-size: 13px !important; }
+        .service-icon.pihole, .service-icon.mesh { background: var(--au-tint); }
+        .game-item:hover { background: #363d4c; transform: none; }
+        .health-fill.cpu, .health-fill.ram, .health-fill.disk, .health-fill.temp { background: var(--nat); }
+        .toast { background: #f1f2f5; color: #17191f; }
+        .toast svg { fill: #147a52; }
+        #refreshbar { background: var(--nat); }
+        #cronModal, #cronLogsModal, #loadingOverlay { background: rgba(10, 11, 14, 0.8) !important; }
+        pre[style] { background: #111318 !important; }
+        .ip-tag { background: var(--au-sky); color: #bcd4ff; } .ip-tag.pub { background: var(--au-mint); color: #9fe7c0; }
+        .rt-seg button.on { background: var(--au-sky); }
+        ::-webkit-scrollbar-thumb { background: #4a4f5c; border-color: #17191f; }
+        [style*="color:#0a7ea4"], [style*="color:#2b44d4"], [style*="color:#4b3fd6"], [style*="color:#7a2fd0"] { color: #a8c7ff !important; }
+        [style*="color:#0b8550"], [style*="color:#0e8a5c"] { color: #8fddb4 !important; }
+        [style*="color:#c2185b"], [style*="color:#d3203a"] { color: #ff9a9a !important; }
+        .btn[id^="pw_b_"] { min-height: 44px; color: var(--au-ink); }
+        input[type="checkbox"] { accent-color: var(--nat); width: 18px; height: 18px; }
+        table { text-align: start; } th, td { text-align: start; }
+
+        /* the channel band */
+        .ch-band { position: sticky; top: 0; z-index: 30; background: #17191f; padding: 10px 0 14px; margin: 0 0 8px; }
+        .ch-tabs { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+        .ch-tab {
+            min-height: 80px; border: 0; border-radius: 16px; background: #2b2f39; color: var(--au-ink); padding: 11px 15px;
+            font-family: inherit; text-align: start; cursor: pointer; display: flex; flex-direction: column; justify-content: center; gap: 4px; min-width: 0;
+        }
+        .ch-tab span { display: flex; align-items: center; gap: 8px; font-size: 13.5px; }
+        .ch-tab svg { width: 19px; height: 19px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+        .ch-tab b { font-size: 19px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: plaintext; font-variant-numeric: tabular-nums; }
+        .ch-tab:hover { background: #363c49; }
+        .ch-tab[aria-selected="true"] { background: var(--nat); color: var(--on-accent); }
+        .ch-tab.alarm b { color: #ff9a9a; } .ch-tab.alarm[aria-selected="true"] b { color: #8a1226; }
+        .ch-tab:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+        [data-tab] { display: none; }
+        .ch-main { grid-auto-flow: dense; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 26px 18px; align-items: start; }
+        .ch-main > .on { display: block; } .ch-main > * { grid-column: span 2; min-width: 0; } .ch-main > .half { grid-column: span 1; }
+        .service-card.on { display: block; }
+        .services-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)) !important; }
+
+        /* home */
+        .hm { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; align-items: start; }
+        .hm > div { display: grid; gap: 16px; }
+        .hm-card { background: var(--au-card); border-radius: 18px; padding: 18px; min-width: 0; }
+        .hm-card h2 { font-size: 16px; margin: 0 0 12px; font-weight: 600; }
+        .hm-k { color: var(--au-mute); font-size: 14.5px; } .hm-big { font-size: 40px; font-weight: 700; line-height: 1.6; }
+        .hm-big.national { color: var(--nat); } .hm-big.generator { color: var(--gen); }
+        .hm-num { font-size: 32px; font-weight: 700; direction: ltr; unicode-bidi: isolate; display: inline-block; font-variant-numeric: tabular-nums; }
+        .hm-num.low { color: #ff9a9a; }
+        .hm-tr { display: grid; grid-template-columns: 62px minmax(0, 1fr); align-items: center; gap: 10px; font-size: 13px; color: var(--au-mute); margin-top: 8px; }
+        .hm-strip { position: relative; height: 32px; border-radius: 7px; overflow: hidden; background: var(--au-tint); direction: ltr; }
+        .hm-strip i { position: absolute; top: 0; bottom: 0; }
+        .hm-ax { display: flex; justify-content: space-between; direction: ltr; font-size: 12px; color: var(--au-mute); margin-right: 72px; margin-top: 5px; } .hm-ax span { direction: rtl; }
+        .hm-leg { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--au-mute); margin-top: 12px; }
+        .hm-leg i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-inline-end: 6px; vertical-align: -1px; }
+        .hm-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+        .hm-stats div { font-size: 13px; color: var(--au-mute); } .hm-stats b { display: block; color: var(--au-ink); font-size: 21px; font-weight: 600; unicode-bidi: plaintext; text-align: right; font-variant-numeric: tabular-nums; }
+        .hm-ev { display: flex; gap: 12px; align-items: center; min-height: 50px; padding: 6px 0; border-bottom: 1px solid var(--au-line); font-size: 14.5px; }
+        .hm-ev:last-child { border: 0; } .hm-ev div { flex: 1; min-width: 0; overflow-wrap: anywhere; } .hm-ev small { display: block; font-size: 13px; color: var(--au-mute); } .hm-ev time { font-size: 13.5px; white-space: nowrap; }
+        .hm-warn { background: #46331f; color: #ffc398; border-radius: 14px; padding: 12px 16px; font-size: 14.5px; margin-bottom: 16px; }
+        .hm-warn[hidden] { display: none; }
+        .hm-q { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+        .hm-q button { border: 0; background: none; box-shadow: none; color: var(--au-ink); font: 500 13px var(--au-font-body); display: flex; flex-direction: column; align-items: center; gap: 6px; cursor: pointer; padding: 0; }
+        .hm-q button span { width: 52px; height: 52px; border-radius: 16px; background: var(--au-tint); display: grid; place-items: center; }
+        .hm-q button:hover span { background: #3a4252; } .hm-q button:disabled { opacity: .55; }
+        .hm-q small { color: var(--au-mute); font-size: 12.5px; font-weight: 400; }
+        .hm-q svg, .ch-btn svg { width: 23px; height: 23px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+        .hm input[type="text"] { width: 100%; height: 46px; padding: 0 14px; font: 500 16px var(--au-font-body); background: #17191f !important; border-color: #757b8a !important; margin-top: 6px; }
+        .ch-btn { min-height: 44px; border: 0; border-radius: 13px; padding: 0 16px; font: 600 14px var(--au-font-body); cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
+        .ch-btn.soft { background: var(--au-tint) !important; color: var(--au-ink) !important; } .ch-btn:disabled { opacity: .6; }
+        .ch-btn:focus-visible, .hm-q button:focus-visible { outline: 3px solid var(--nat); outline-offset: 3px; }
+        .hm-msg { font-size: 13.5px; margin-top: 8px; min-height: 20px; }
+        @media (max-width: 1000px) { .ch-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); } .hm { grid-template-columns: minmax(0, 1fr); } .ch-main > .half { grid-column: span 2; } }
+        @media (max-width: 560px) {
+            .container { padding: 12px 14px 32px; } .ch-tabs { gap: 7px; } .ch-tab { min-height: 62px; padding: 8px 10px; border-radius: 13px; }
+            .ch-tab span { font-size: 12px; gap: 5px; } .ch-tab svg { width: 16px; height: 16px; } .ch-tab b { font-size: 15px; }
+            .hm-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+
+        /* right-to-left page: numbers with units keep their own direction, charts stay left to right */
+        body { text-align: right; }
+        .ch-main :not(svg, svg *, input, select, textarea) { unicode-bidi: plaintext; }
+        .ch-main div, .ch-main p, .ch-main label, .ch-main th, .ch-main td, .ch-main summary, .ch-main h2, .ch-main option { text-align: right; }
+        .ch-main td.n, .ch-main th.n { text-align: right !important; }
+        .ch-main input, .ch-main select, .ch-main textarea { text-align: right; }
+        canvas, .ch-main svg { direction: ltr; }
+        .health-bar, .perf-bar { direction: rtl; }
+        .ch-main button, .ch-main .btn-service, .ch-main .action-btn { text-align: center; text-transform: none; letter-spacing: 0; }
+        .section-title, th, .status-badge, .games-title, .speed-label, .top-list-title, .section-kicker { text-transform: none !important; letter-spacing: 0 !important; }
+        .section-kicker:empty { display: none; }
+        .btn, a.btn, .ip-copy { background: var(--au-tint) !important; color: var(--au-ink) !important; border: 0 !important; box-shadow: none !important; }
+        .ip-copy { min-height: 36px; padding: 0 12px; }
+        #pw_b_national[style*="168, 199, 255"], #pw_b_generator[style*="255, 176, 122"] { color: #10203f !important; }
+        #pw_b_national[style*="168, 199, 255"] { background: var(--nat) !important; } #pw_b_generator[style*="255, 176, 122"] { background: var(--gen) !important; }
+        .cards-grid { min-width: 0; }
+        #events-section .ev-list, #events-section .ev-notify { background: var(--au-card); border-radius: 18px; padding: 8px 18px; }
+        .ev-list { max-height: 460px !important; } .ev-row { border-top: 1px solid var(--au-line); font-size: 14.5px; min-height: 48px; align-items: center; } .ev-row .ev-dot { margin-top: 0; }
+        .ev-time { margin-inline-start: auto !important; margin-left: 0 !important; font-family: inherit; }
+        .ev-notify { margin-top: 12px; } .ev-notify summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+        .ch-main .game-name { max-width: none; direction: ltr; flex: 0 1 auto; }
+        .health-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
+        .btn-service { white-space: normal; line-height: 1.35; }
+        #doctor_section button, #doctor_section a, a[href="/usage"] { background: var(--au-tint) !important; color: var(--au-ink) !important; border: 0 !important; box-shadow: none !important; border-radius: 12px !important; min-height: 44px; display: inline-flex; align-items: center; padding: 0 16px !important; font-size: 14px !important; }
+        #doctor_section button[style*="none"] { display: none; }
     </style>
     <script>
 // "18:05" or "2026-12-18 18:05:09" -> "6:05 PM", "2026-12-18 6:05 PM" (12-hour clock everywhere).
@@ -4049,8 +4198,8 @@ function rtChart(hist, f) {
     const line = pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p.rx).toFixed(1)}`).join('');
     const last = pts[pts.length - 1];
     el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Fiber Rx signal history">
-        <line x1="0" x2="${W}" y1="${y(f.rx_warn)}" y2="${y(f.rx_warn)}" stroke="#f59e0b" stroke-dasharray="4 4" stroke-width="1"/>
-        <text x="${W - 4}" y="${y(f.rx_warn) - 4}" text-anchor="end" font-size="10" fill="#b45309">alert ${f.rx_warn} dBm</text>
+        <line x1="0" x2="${W}" y1="${y(f.rx_warn)}" y2="${y(f.rx_warn)}" stroke="#ffb07a" stroke-dasharray="4 4" stroke-width="1"/>
+        <text x="${W - 4}" y="${y(f.rx_warn) - 4}" text-anchor="end" font-size="10" fill="#ffb07a">alert ${f.rx_warn} dBm</text>
         <path d="${line}" fill="none" stroke="var(--primary, #7c5cff)" stroke-width="2" vector-effect="non-scaling-stroke"/>
         <circle cx="${x(last.t)}" cy="${y(last.rx)}" r="3" fill="var(--primary, #7c5cff)"/>
         <text x="4" y="12" font-size="10" fill="currentColor" opacity=".6">${hi.toFixed(0)} dBm</text>
@@ -4108,8 +4257,8 @@ function rtBars(el, rows, labelOf) {
     let bars = '';
     rows.forEach((r, i) => {
         const x = 2 + i * bw, hd = y(r.down), hu = y(r.up), w = Math.max(1, bw - 2);
-        bars += `<rect x="${x}" y="${H - B - hd}" width="${w}" height="${hd}" fill="#16b67a" rx="1"><title>${rtEsc(labelOf(r))}: ↓ ${fmtGB(r.down)} ↑ ${fmtGB(r.up)}</title></rect>`;
-        bars += `<rect x="${x}" y="${H - B - hd - hu}" width="${w}" height="${hu}" fill="#22c3ee" rx="1"><title>${rtEsc(labelOf(r))}: ↑ ${fmtGB(r.up)}</title></rect>`;
+        bars += `<rect x="${x}" y="${H - B - hd}" width="${w}" height="${hd}" fill="#8fddb4" rx="1"><title>${rtEsc(labelOf(r))}: ↓ ${fmtGB(r.down)} ↑ ${fmtGB(r.up)}</title></rect>`;
+        bars += `<rect x="${x}" y="${H - B - hd - hu}" width="${w}" height="${hu}" fill="#8fd3e8" rx="1"><title>${rtEsc(labelOf(r))}: ↑ ${fmtGB(r.up)}</title></rect>`;
     });
     const first = labelOf(rows[0]), last = labelOf(rows[n - 1]);
     el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Data usage">${bars}
@@ -4151,8 +4300,8 @@ function loadRouterLive() {
         const x = i => W * i / (pts.length - 1), y = v => H - 4 - (H - 8) * v / max;
         const path = k => pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p[k]).toFixed(1)}`).join('');
         el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Live router speed">
-            <path d="${path('down_bps')}" fill="none" stroke="#16b67a" stroke-width="2" vector-effect="non-scaling-stroke"/>
-            <path d="${path('up_bps')}" fill="none" stroke="#22c3ee" stroke-width="2" vector-effect="non-scaling-stroke"/>
+            <path d="${path('down_bps')}" fill="none" stroke="#8fddb4" stroke-width="2" vector-effect="non-scaling-stroke"/>
+            <path d="${path('up_bps')}" fill="none" stroke="#8fd3e8" stroke-width="2" vector-effect="non-scaling-stroke"/>
             <text x="${W - 2}" y="10" font-size="10" text-anchor="end" fill="currentColor" opacity=".6">${fmtBps(max)}</text></svg>`;
     }).catch(() => {}).finally(() => { _rtLiveBusy = false; });
 }
@@ -4161,7 +4310,7 @@ function loadEvents() {
     if (!box) return;
     fetch('/api/events').then(r => r.json()).then(j => {
         const ev = (j && j.events) || [];
-        box.innerHTML = ev.length ? ev.map(e => `<div class="ev-row"><span class="ev-dot ${rtEsc(e.level)}"></span><div><div class="ev-t">${rtEsc(e.title)}</div>${e.detail ? `<div class="ev-d">${rtEsc(e.detail)}</div>` : ''}</div><span class="ev-time">${rtEsc(t12(String(e.time || '').slice(5, 16)))}</span></div>`).join('')
+        box.innerHTML = ev.length ? ev.map(e => `<div class="ev-row"><span class="ev-dot ${rtEsc(e.level)}"></span><div><div class="ev-t">${rtEsc(e.title_ar || e.title)}</div>${e.detail_ar || e.detail ? `<div class="ev-d">${rtEsc(e.detail_ar || e.detail)}</div>` : ''}</div><span class="ev-time">${rtEsc(t12(String(e.time || '').slice(5, 16)))}</span></div>`).join('')
             : '<div class="ip-note">No events yet. Fiber, internet, service, disk and new-device changes appear here.</div>';
     }).catch(() => {});
 }
@@ -4234,7 +4383,7 @@ window.addEventListener('DOMContentLoaded', () => {
     // Live speed keeps a router login open, so poll only while the card is on screen.
     const sec = document.getElementById('router-section');
     if (sec && 'IntersectionObserver' in window) {
-        new IntersectionObserver(es => { _rtVisible = es.some(e => e.isIntersecting); if (_rtVisible) loadRouterLive(); }).observe(sec);
+        new IntersectionObserver(es => { _rtVisible = es.some(e => e.isIntersecting) || document.body.dataset.now === 'home'; if (_rtVisible) loadRouterLive(); }).observe(sec);
     } else { _rtVisible = true; }
     setInterval(loadRouterLive, 2000);
 });
@@ -4264,6 +4413,553 @@ function copyIp(btn) {
             }
         });
     </script>
+    <script>
+    /* Live channels: tabs, the home page, and Arabic labels. It listens to the
+       answers the sections below already fetch, so nothing is polled twice. */
+    (function () {
+        const $ = id => document.getElementById(id);
+        const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+        const put = (id, v) => { const e = $(id); if (e && e.textContent !== v) e.textContent = v; };
+        const TABS = ['home', 'net', 'pow', 'snd', 'ph', 'srv'];
+        const S = {down: 0, alerts: []};
+        const ltr = s => '\\u2066' + s + '\\u2069';
+        const clock = d => ltr((d.getHours() % 12 || 12) + ':' + String(d.getMinutes()).padStart(2, '0')) + ' ' + (d.getHours() < 12 ? 'ص' : 'م');
+        function when(ts) {
+            const d = new Date(ts * 1000), n = new Date(), y = new Date(n); y.setDate(n.getDate() - 1);
+            if (d.toDateString() === n.toDateString()) return clock(d);
+            return (d.toDateString() === y.toDateString() ? 'أمس' : ltr(d.getDate() + '/' + (d.getMonth() + 1))) + ' ' + clock(d);
+        }
+        function dur(s) { const m = Math.round(s / 60), h = Math.floor(m / 60); return (h ? h + ' س ' : '') + (m % 60 || !h ? m % 60 + ' د' : ''); }
+        const midnight = () => new Date().setHours(0, 0, 0, 0) / 1000;
+        const parseT = s => { const d = new Date(String(s).replace(' ', 'T')); return isNaN(d) ? null : d / 1000; };
+        const bar = (a, b, c, t) => '<i title="' + esc(t || '') + '" style="left:' + Math.max(0, a / 864) + '%;width:' + Math.max(0.35, (b - a) / 864) + '%;background:' + c + '"></i>';
+
+        function warn() {
+            const w = [];
+            if (S.net === false) w.push('الإنترنت مقطوع هسه');
+            if (S.phOff) w.push('الحجب واكف');
+            if (S.down) w.push('Tailscale واكف');
+            if (S.disk >= 85) w.push('الهارد ممتلي ' + S.disk + '%');
+            if (S.low) w.push('رصيد المولدة قليل');
+            if (S.pending) w.push(S.pending === 1 ? 'فترة وحدة تنتظر الرصيد' : S.pending + ' فترات تنتظر الرصيد');
+            $('hm_warn').hidden = !w.length; put('hm_warn', w.join(' · '));
+            const bad = S.net === false || S.phOff || S.down || S.disk >= 85 || S.low;
+            put('ch_home', S.net == null ? '…' : bad ? 'يحتاج انتباه' : 'كلشي تمام');
+            document.querySelector('[data-go=home]').classList.toggle('alarm', !!bad);
+        }
+        function netStrip() {
+            const now = Date.now() / 1000 - midnight();
+            $('hm_s_net').innerHTML = bar(0, now, '#8fddb4', 'شغال') + (S.outages || []).map(o => {
+                const a = parseT(o.started_at), b = o.ongoing ? Date.now() / 1000 : parseT(o.ended_at);
+                return a && b && b > midnight() ? bar(Math.max(0, a - midnight()), b - midnight(), '#ff9a9a', 'انقطاع') : '';
+            }).join('');
+        }
+        function speed() {
+            const fresh = S.live && Date.now() - S.liveAt < 8000;
+            put('ch_net', S.net === false ? 'مقطوع' : fresh ? ltr(fmtBps(S.live.down_bps)) : S.net ? 'شغال' : '…');
+            document.querySelector('[data-go=net]').classList.toggle('alarm', S.net === false);
+        }
+        const ON = ['active', 'Enabled'];
+        const FEED = {
+            '/api/quick-status': d => {
+                const s = d.services || {}; S.phOff = s.ph !== 'Enabled'; const keys = ['vpn', 'bot', 'jelly', 'fb', 'ts'].filter(k => s[k] !== undefined);
+                S.net = d.internet; S.outages = d.outages; S.disk = Number(d.disk) || 0;
+                S.down = s.ts !== undefined && s.ts !== 'active' ? 1 : 0;   /* the others may be off on purpose */
+                put('ch_srv', keys.filter(k => s[k] === 'active').length + ' من ' + keys.length);
+                S.yt = s.yt; S.ph = s.ph;
+                put('hm_yt', s.yt === 'Blocked' ? 'محجوب' : 'مسموح');
+                put('hm_ph', s.ph === 'Enabled' ? 'يحجب' : 'واكف');
+                if (s.ph !== 'Enabled') put('ch_ph', 'واكف'); else if (S.pct) put('ch_ph', S.pct);
+                document.querySelector('[data-go=ph]').classList.toggle('alarm', s.ph !== 'Enabled');
+                if (d.speedtest && d.speedtest.down) put('hm_sp', ltr(d.speedtest.down + ' Mb/s'));
+                netStrip(); warn(); speed();
+            },
+            '/api/router-live': d => {
+                if (!d.ok || d.down_bps == null) return;
+                S.live = d; S.liveAt = Date.now(); speed();
+                put('hm_down', ltr(fmtBps(d.down_bps))); put('hm_up', ltr(fmtBps(d.up_bps)));
+                const p = d.points || []; if (p.length < 2) return;
+                const max = Math.max(1e5, ...p.map(x => x.down_bps)), X = i => 600 * i / (p.length - 1), Y = v => 106 - 100 * v / max;
+                const line = p.map((x, i) => X(i).toFixed(1) + ',' + Y(x.down_bps).toFixed(1)).join(' ');
+                $('hm_live').innerHTML = '<svg viewBox="0 0 600 110" preserveAspectRatio="none" style="width:100%;height:110px;display:block" role="img" aria-label="سرعة التنزيل المباشرة"><polygon points="0,110 ' + line + ' 600,110" fill="#a8c7ff" opacity=".2"/><polyline points="' + line + '" fill="none" stroke="#a8c7ff" stroke-width="2.5" vector-effect="non-scaling-stroke"/></svg>';
+            },
+            '/api/router-usage': d => { if (d.ok) put('hm_today', ltr(fmtGB(d.today.down))); },
+            '/api/router-status': d => { const f = d.fiber || {}; put('hm_rx', f.online === false ? 'مقطوع' : f.rx_dbm != null ? ltr(f.rx_dbm.toFixed(1) + ' dBm') : '—'); },
+            '/api/power': d => {
+                if (!d.ok) return;
+                const n = d.source === 'national' ? 'وطنية' : 'مولدة';
+                put('ch_pow', n); put('hm_pow', n); $('hm_pow').className = 'hm-big ' + d.source;
+                put('hm_since', 'من ' + when(d.changed_at) + '، صار ' + dur(Date.now() / 1000 - d.changed_at) + (d.ac === false ? '، اللابتوب على البطارية' : ''));
+            },
+            '/api/power/report': d => {
+                if (!d.ok) return;
+                put('hm_h_nat', dur(d.today.national)); put('hm_h_gen', dur(d.today.generator));
+                const t = d.days[d.days.length - 1];
+                $('hm_s_pow').innerHTML = (t ? t.parts : []).map(p => bar(p.from, p.to, p.source === 'national' ? 'var(--nat)' : 'var(--gen)', (p.source === 'national' ? 'وطنية ' : 'مولدة ') + dur(p.to - p.from))).join('');
+            },
+            '/api/sound': d => {
+                const off = d.settings && !d.settings.enabled;
+                put('ch_snd', off ? 'مطفي' : d.running && typeof d.level === 'number' ? ltr(d.level.toFixed(0) + ' dB') : '…');
+                if (d.settings) S.thr = typeof d.threshold_now === 'number' ? d.threshold_now : d.settings.threshold;
+                document.querySelector('[data-go=snd]').classList.toggle('alarm', !off && typeof d.level === 'number' && S.thr != null && d.level >= S.thr);
+            },
+            '/api/events': d => {
+                const ev = d.events || [];
+                $('hm_ev').innerHTML = ev.slice(0, 5).map(e => '<div class="hm-ev"><span class="ev-dot ' + esc(e.level) + '" style="margin:0"></span><div>' + esc(e.title_ar || e.title) + (e.detail_ar || e.detail ? '<small>' + esc(e.detail_ar || e.detail) + '</small>' : '') + '</div><time>' + when(e.t) + '</time></div>').join('') || '<div class="hm-k">ماكو أحداث بعد.</div>';
+                $('hm_s_snd').innerHTML = ev.filter(e => e.kind === 'sound' && e.t >= midnight()).map(e => bar(e.t - midnight(), e.t - midnight() + 300, '#ff9a9a', e.title_ar || e.title)).join('');
+            },
+            '/api/genbal': d => {
+                if (!d.ok) return;
+                $('hm_gb').hidden = !d.configured; if (!d.configured) return;
+                S.gb = d; S.low = !!d.low; S.pending = (d.pending || []).length;
+                put('hm_bal', gbFmt(d.balance)); $('hm_bal').classList.toggle('low', !!d.low);
+                put('hm_left', d.days_left != null ? 'يكفي حوالي ' + Math.floor(d.days_left) + ' يوم. معدل الصرف ' + ltr(gbFmt(Math.round(d.avg_day))) + ' باليوم' : '');
+                const r = target(); $('hm_end').disabled = $('hm_save').disabled = !r;
+                put('hm_lbl', r ? 'الرصيد بعد فترة ' + ltr(r.day.slice(8) + '/' + r.day.slice(5, 7)) + '، ' + ltr(t12(r.from).replace(/ .M/, '') + '–' + t12(r.to).replace(/ .M/, '')) + ' ' + (parseInt(r.to) < 12 ? 'ص' : 'م') : 'ماكو فترة تنتظر الرصيد');
+                warn();
+            }
+        };
+        function target() { const d = S.gb || {}; return (d.pending || [])[0] || d.current || (d.rows || []).find(r => r.status !== 'upcoming'); }
+        const real = window.fetch;
+        window.fetch = async function (u, o) {
+            const r = await real.apply(this, arguments);
+            try {
+                const path = new URL(typeof u === 'string' ? u : u.url, location.href).pathname, k = path.startsWith('/api/genbal') ? '/api/genbal' : path;
+                if (r.ok && FEED[k]) r.clone().json().then(FEED[k]).catch(e => console.error('home', k, e));
+            } catch (e) {}
+            return r;
+        };
+
+        function go(tab, keep) {
+            if (!TABS.includes(tab)) tab = 'home';
+            S.tab = tab; document.body.dataset.now = tab;
+            document.querySelectorAll('[data-tab]').forEach(e => e.classList.toggle('on', e.dataset.tab.split(' ').includes(tab)));
+            document.querySelectorAll('.ch-tab').forEach(b => { const on = b.dataset.go === tab; b.setAttribute('aria-selected', on); b.tabIndex = on ? 0 : -1; });
+            try { localStorage.setItem('dash_tab', tab); } catch (e) {}
+            if (!keep) { history.replaceState(null, '', '#' + tab); window.scrollTo(0, 0); }
+            window.dispatchEvent(new Event('resize'));       /* canvases redraw at their real width */
+            if (tab === 'snd' && window.pollSound) pollSound(true);
+            _rtVisible = tab === 'home' || tab === 'net';     /* live speed keeps a router login open */
+            if (_rtVisible) loadRouterLive();
+        }
+        window.goTab = go;
+
+        /* Labels of the older sections, by exact text. Data is never touched. */
+        const AR = {
+            "Online": "متصل",
+            "Download": "تنزيل",
+            "Upload": "رفع",
+            "Public": "عام",
+            "Copy": "نسخ",
+            "Refresh": "تحديث",
+            "Today": "اليوم",
+            "Yesterday": "أمس",
+            "This month": "هذا الشهر",
+            "Last 30 days": "آخر 30 يوم",
+            "Internet (WAN)": "الإنترنت (WAN)",
+            "Connected": "متصل",
+            "Type": "النوع",
+            "Gateway": "البوابة",
+            "ISP BRAS": "BRAS مزود الخدمة",
+            "Fiber traffic": "مرور الفايبر",
+            "Router": "الراوتر",
+            "Firmware": "السوفتوير",
+            "Hardware": "الهاردوير",
+            "Uptime": "مدة التشغيل",
+            "Optics": "وحدة الضوء",
+            "Internet is down": "الإنترنت مقطوع",
+            "The server cannot reach the internet.": "السيرفر ما يوصل للإنترنت.",
+            "Free some space on the server.": "فضّي مساحة على السيرفر.",
+            "Add person": "إضافة شخص",
+            "Power source": "مصدر الكهرباء",
+            "Generator": "مولدة",
+            "National grid": "وطنية",
+            "Last 7 days": "آخر 7 أيام",
+            "Generator balance": "رصيد المولدة",
+            "Enter the balance on the generator meter now to start tracking.": "اكتب رصيد عداد المولدة هسه حتى تبدي المتابعة.",
+            "Opening balance": "رصيد البداية",
+            "Start tracking": "ابدي المتابعة",
+            "Period": "الفترة",
+            "Current balance": "الرصيد الحالي",
+            "Added balance": "الرصيد المضاف",
+            "Note": "ملاحظة",
+            "Save balance": "احفظ الرصيد",
+            "Add balance": "أضف رصيد",
+            "Spent today": "المصروف اليوم",
+            "Spent this month": "المصروف هذا الشهر",
+            "Added this month": "المضاف هذا الشهر",
+            "Average a day": "المعدل باليوم",
+            "last 14 full days": "آخر 14 يوم كامل",
+            "Spent per month": "المصروف بالشهر",
+            "Start": "تشغيل",
+            "Waiting for the balance": "ينتظر الرصيد",
+            "Entered": "مسجّل",
+            "No generator": "بدون مولدة",
+            "Tracking settings": "إعدادات المتابعة",
+            "From day": "من يوم",
+            "Balance per kWh": "الرصيد لكل كيلوواط ساعة",
+            "Cut periods": "أوقات القطع",
+            "Save settings": "احفظ الإعدادات",
+            "Internet doctor": "طبيب الإنترنت",
+            "Check now": "افحص هسه",
+            "PDF report": "تقرير PDF",
+            "Below the threshold": "تحت الحد",
+            "Threshold": "الحد",
+            "Who was loud today": "منو علّى صوته اليوم",
+            "Father": "الأب",
+            "Mother": "الأم",
+            "Children": "الأطفال",
+            "Other sounds": "أصوات ثانية",
+            "YouTube Block": "حظر يوتيوب",
+            "Enable": "تفعيل",
+            "Disable": "إيقاف",
+            "Enabled": "مفعّل",
+            "inactive": "متوقف",
+            "Stop": "إيقاف",
+            "Telegram Bot": "بوت تيليكرام",
+            "active": "شغّال",
+            "Restart": "إعادة تشغيل",
+            "Top Blocked Domains": "أكثر الدومينات المحظورة",
+            "Top Clients": "أكثر الأجهزة طلباً",
+            "Search": "بحث",
+            "Blocked": "محظور",
+            "Ping": "البنك",
+            "failed": "خربانة",
+            "running": "شغّال",
+            "All": "الكل",
+            "Cancel": "إلغاء",
+            "Close": "إغلاق",
+            "System Up To Date": "النظام محدّث",
+            "Pi-hole Up To Date": "Pi-hole محدّث",
+            "Rollback": "الرجوع للنسخة السابقة",
+            "Not checked yet": "ما انفحص بعد",
+            "restart": "إعادة تشغيل",
+            "It did not answer, the server restarted it": "جان ما يجاوب والسيرفر شغله من جديد",
+            "It still does not answer after a restart": "بعده ما يجاوب حتى بعد إعادة التشغيل",
+            "This check is too old. Run the check again.": "هذا الفحص قديم. افحص مرة ثانية.",
+            "Router is restarting. Internet is back in about 2-3 minutes.": "الراوتر دا يسوي ريستارت. الإنترنت يرجع بعد 2-3 دقايق تقريباً.",
+            "YouTube block turning on or off": "حجب اليوتيوب يشتغل أو ينطفي",
+            "Other Pi-hole block groups on or off (games, Google Play…)": "مجموعات حجب ثانية بـ Pi-hole تشتغل أو تنطفي، مثل الألعاب وGoogle Play",
+            "Pi-hole ad blocking on or off": "حجب الإعلانات بـ Pi-hole يشتغل أو ينطفي",
+            "Services starting or stopping (Tailscale, VPN, Jellyfin…)": "خدمات تشتغل أو توكف، مثل Tailscale وJellyfin والـ VPN",
+            "Device block schedules": "جداول حظر الأجهزة",
+            "New device on the network": "جهاز جديد على الشبكة",
+            "Fiber and internet": "الفايبر والإنترنت",
+            "server": "سيرفر",
+            "Disk, temperature and reboots": "الهارد، الحرارة وإعادة التشغيل",
+            "Loud sound at home (server microphone)": "صوت عالي بالبيت (مايكروفون السيرفر)",
+            "Power source changes (national grid or generator)": "تغيّر مصدر الكهرباء (وطنية أو مولدة)",
+            "Daily summary at 10 PM": "ملخص يومي الساعة 10 بالليل",
+            "Self-repair: services, disk and battery": "التصليح الذاتي: الخدمات والهارد والبطارية",
+            "Also notify for changes made by hand from the dashboard or app": "نبّهني حتى على التغييرات اللي أسويها بإيدي من الداشبورد أو التطبيق",
+            "Phone: server unreachable for 30 minutes, and back": "الموبايل: السيرفر ما يوصل 30 دقيقة، ومن يرجع",
+            "Home Server": "داشبورد البيت",
+            "Offline": "مقطوع",
+            "Run Speed Test": "افحص السرعة",
+            "Gateway 192.168.100.1": "البوابة 192.168.100.1",
+            "LAN": "البيت",
+            "Global (stable)": "عام ثابت",
+            "Temporary (privacy)": "مؤقت للخصوصية",
+            "Fiber Rx": "استقبال الفايبر",
+            "Fiber Tx": "إرسال الفايبر",
+            "ONU temp": "حرارة الراوتر",
+            "Fiber link": "خط الفايبر",
+            "Live speed, whole router": "السرعة المباشرة لكل البيت",
+            "Data usage, whole router": "الاستهلاك لكل البيت",
+            "30 days": "30 يوم",
+            "48 h": "48 ساعة",
+            "48 hours": "48 ساعة",
+            "Rx signal, last 24 h": "إشارة الاستقبال، آخر 24 ساعة",
+            "Status": "الحالة",
+            "WAN IPv4": "عنوان WAN",
+            "Model": "الموديل",
+            "CPU / Memory": "المعالج / الذاكرة",
+            "Updated": "آخر تحديث",
+            "Loading…": "جاي التحميل…",
+            "Live Bandwidth": "مرور السيرفر المباشر",
+            "↓ Download": "↓ تنزيل",
+            "↑ Upload": "↑ رفع",
+            "Loud sound at home": "صوت عالي بالبيت",
+            "The app sends a notification only for what is ticked here. It checks about every 15 minutes.": "التطبيق يرسل إشعار بس للي مأشّر هنا.",
+            "Notifications only, to the people listed here: each gets just the kinds ticked for them and cannot control anything. They first open the bot in Telegram and press Start.": "إشعارات بس، للأشخاص المكتوبين هنا. كل شخص توصله الأنواع المأشّرة إله وما يكدر يتحكم بشي. أول شي يفتح البوت بتلكرام ويضغط Start.",
+            "To find a chat ID, that person sends any message to @userinfobot in Telegram; it answers with the number.": "حتى تعرف رقم المحادثة، خلي الشخص يرسل أي رسالة لـ @userinfobot بتلكرام ويجاوبه بالرقم.",
+            "Last 7 days, hour by hour": "آخر 7 أيام، ساعة بساعة",
+            "Enter the balance after a cut period": "سجّل الرصيد بعد فترة القطع",
+            "Top up the meter": "شحن العداد",
+            "No generator in this period": "ما اشتغلت المولدة بهالفترة",
+            "Spent per day, last 31 days": "المصروف باليوم، آخر 31 يوم",
+            "Periods (last 60)": "الفترات (آخر 60)",
+            "Month": "الشهر",
+            "Spent": "المصروف",
+            "Added": "المضاف",
+            "Days": "أيام",
+            "End": "النهاية",
+            "Edit": "تعديل",
+            "Cut period now": "فترة القطع هسه",
+            "Next": "الجاية",
+            "Not set up": "مو مفعّل بعد",
+            "Could not load": "ما كدرت أحمّله",
+            "Numbers only.": "أرقام بس.",
+            "Enter the current balance.": "اكتب الرصيد الحالي.",
+            "Balance saved.": "انحفظ الرصيد.",
+            "Saved as no generator.": "انحفظت: ما اشتغلت المولدة.",
+            "Settings saved.": "انحفظت الإعدادات.",
+            "Enter the amount you added.": "اكتب المبلغ اللي ضفته.",
+            "Could not reach the server.": "السيرفر ما جاوب.",
+            "Higher than the balance before this period. If you topped up, enter it in Added balance.": "أعلى من الرصيد قبل الفترة. إذا شحنت، اكتبه بخانة الرصيد المضاف.",
+            "Warn when it lasts fewer than (days)": "نبّهني إذا بقى أقل من (أيام)",
+            "The balance is asked for 15 minutes after the national grid comes back. A period with no generator at all is set to 0 by itself. A low-balance warning is sent once when the reading will last the set number of days or fewer (0 turns it off).": "ينطلب الرصيد بعد 15 دقيقة من رجوع الوطنية. الفترة اللي ما اشتغلت بيها المولدة تنحسب صفر وحدها. تنبيه الرصيد القليل يوصل مرة وحدة (0 يطفيه).",
+            "Restart router": "إعادة تشغيل الراوتر",
+            "Checking…": "دا يفحص…",
+            "Fiber": "الفايبر",
+            "Sign-in to provider": "الدخول لمزود الخدمة",
+            "Internet": "الإنترنت",
+            "Response": "الاستجابة",
+            "Sound Level": "مستوى الصوت",
+            "(microphone on)": "(المايك شغال)",
+            "(alerts off)": "(التنبيهات مطفية)",
+            "(starting microphone…)": "(دا يشتغل المايك…)",
+            "Off": "مطفي",
+            "Above the threshold": "فوق الحد",
+            "· level only; short clips of non-human sounds are kept so you can play them back, voices never are": "· يقيس المستوى بس. تنحفظ مقاطع قصيرة من الأصوات غير البشرية، وأصوات الناس ما تنحفظ أبداً",
+            "Last 2 minutes (live, every second)": "آخر دقيقتين (مباشر)",
+            "Last 24 hours (per minute: loudest second and average)": "آخر 24 ساعة (أعلى ثانية والمعدل لكل دقيقة)",
+            "Loudest second": "أعلى ثانية",
+            "Average": "المعدل",
+            "Alert threshold": "حد التنبيه",
+            "(voice pitch and a local AI sound model, a rough guide)": "(تقدير تقريبي من نبرة الصوت)",
+            "(man voice)": "(صوت رجال)",
+            "(woman voice)": "(صوت مرة)",
+            "(son or daughter)": "(ابن أو بنت)",
+            "(not a voice)": "(مو صوت إنسان)",
+            "times today": "مرة اليوم",
+            "Other sounds today:": "أصوات ثانية اليوم:",
+            "TV": "تلفزيون",
+            "Nothing above the threshold yet today.": "ماكو صوت فوق الحد اليوم.",
+            "Network Quota & Traffic Tracker": "مرور شبكة السيرفر",
+            "Device usage (24h)": "استهلاك الأجهزة (24 ساعة)",
+            "↓ Total RX": "↓ المستلم",
+            "↑ Total TX": "↑ المرسل",
+            "📊 Combined": "المجموع",
+            "↓ Tailscale RX": "↓ مستلم Tailscale",
+            "↑ Tailscale TX": "↑ مرسل Tailscale",
+            "📊 Combined TS": "مجموع Tailscale",
+            "From:": "من:",
+            "To:": "إلى:",
+            "Download (RX)": "التنزيل",
+            "Upload (TX)": "الرفع",
+            "Download (RX):": "التنزيل:",
+            "Upload (TX):": "الرفع:",
+            "Combined Total:": "المجموع:",
+            "No traffic consumption records found for the selected date range.": "ماكو سجل استهلاك لهالتواريخ.",
+            "Loading traffic history...": "جاي التحميل…",
+            "Failed to load traffic report.": "ما كدرت أحمّل التقرير.",
+            "Service Controls": "التحكم بالخدمات",
+            "Pi-hole Adblock": "حجب الإعلانات (Pi-hole)",
+            "Disabled": "متوقف",
+            "Disable for time": "أوقفه مؤقتاً",
+            "Disables blocking, then enables it automatically after the chosen minutes.": "يوقف الحجب ويرجع يشتغل وحده بعد الدقايق اللي تختارها.",
+            "Blocking re-enables in": "الحجب يرجع بعد",
+            "Pi-hole should now be re-enabled.": "الحجب المفروض رجع يشتغل.",
+            "Jellyfin & FTP": "Jellyfin و FTP",
+            "Jelly ⏻ ON": "تشغيل Jelly",
+            "Jelly ⏻ OFF": "إيقاف Jelly",
+            "FTP ⏻ ON": "تشغيل FTP",
+            "FTP ⏻ OFF": "إيقاف FTP",
+            "Tailscale Mesh": "Tailscale",
+            "unknown": "مو معروف",
+            "Pi-hole Statistics": "إحصائيات الحجب",
+            "Total Queries (Today)": "كل الطلبات اليوم",
+            "Queries Blocked": "الطلبات المحجوبة",
+            "Percent Blocked": "نسبة الحجب",
+            "Domains on Blocklist": "دومينات بقوائم الحجب",
+            "Pi-hole Top Lists (Today)": "الأكثر اليوم",
+            "Recent DNS Query Search": "البحث بطلبات DNS",
+            "Time": "الوقت",
+            "Domain": "الدومين",
+            "Device": "الجهاز",
+            "List action": "إجراء",
+            "Allow": "سماح",
+            "Block": "حظر",
+            "Not blocked": "مسموح",
+            "Allowed": "مسموح",
+            "Search a domain or device to see its five most recent queries.": "ابحث عن دومين أو جهاز حتى تشوف آخر خمس طلبات.",
+            "No recent queries found.": "ماكو طلبات حديثة.",
+            "Sub Control Groups": "مجموعات الحجب",
+            "Active": "فعّال",
+            "Inactive": "متوقف",
+            "ON": "حظر",
+            "OFF": "فتح",
+            "Recent Speed Tests": "آخر فحوصات السرعة",
+            "● Live · every 10 s": "مباشر · كل 10 ثواني",
+            "Plugged (Full)": "على الكهرباء (ممتلية)",
+            "Charging": "دا تشحن",
+            "On battery": "على البطارية",
+            "▶ Connect (Up)": "اتصال",
+            "🔄 Reconnect": "إعادة اتصال",
+            "⏹ Disconnect": "قطع الاتصال",
+            "IP Address": "العنوان",
+            "Hostname / Device": "اسم الجهاز",
+            "User": "المستخدم",
+            "OS": "النظام",
+            "offline,": "مو متصل",
+            "offline": "مو متصل",
+            "idle;": "خامل",
+            "idle": "خامل",
+            "active;": "نشط",
+            "-": "متصل",
+            "● Secure Root Shell": "محمي",
+            "⚡ Execute": "نفّذ",
+            "Quick Diagnostic Presets:": "أوامر جاهزة:",
+            "Disk Usage (df -h)": "مساحة الهارد (df -h)",
+            "Memory (free -m)": "الذاكرة (free -m)",
+            "Listening Ports": "المنافذ المفتوحة",
+            "Scheduled Cron Jobs & Management": "المهام المجدولة",
+            "Schedule & Meaning": "التوقيت",
+            "Task Description": "المهمة",
+            "Actions": "إجراءات",
+            "Edit Time": "عدّل الوقت",
+            "📋 View Logs": "السجل",
+            "-- Custom Schedule --": "توقيت مخصص",
+            "Cron Schedule Expression:": "صيغة التوقيت:",
+            "Cron Schedule Expression (e.g. */5 * * * *)": "صيغة التوقيت (مثلاً */5 * * * *)",
+            "Edit Cron Schedule": "تعديل التوقيت",
+            "Save Schedule": "احفظ التوقيت",
+            "Updates ad-blocking gravity lists and database records to ensure secure and up-to-date filtering.": "يحدّث قوائم حجب الإعلانات.",
+            "Checks battery level every 5 minutes. If running on battery and charge drops to 25% or below, sends an instant Telegram alert.": "يفحص البطارية كل 5 دقايق وينبّه بتلكرام إذا نزلت إلى 25% أو أقل.",
+            "Web Deployer & GitHub Repository": "التحديث من GitHub",
+            "GitHub Repository URL:": "رابط المستودع:",
+            "🚀 Deploy Now from GitHub": "حدّث الداشبورد من GitHub",
+            "System Actions": "إجراءات النظام",
+            "Restart All": "إعادة تشغيل الخدمات",
+            "Reboot OS": "إعادة تشغيل السيرفر",
+            "Reboot Router": "إعادة تشغيل الراوتر",
+            "Reboot Router + Server": "الراوتر والسيرفر سوا",
+            "Logout Admin": "تسجيل الخروج",
+            "NETWORK RELIABILITY": "",
+            "Internet:": "الإنترنت:",
+            "Done": "تم",
+            "Processing Operation...": "دا ينفّذ…",
+            "Please wait while the server executes the requested action.": "انتظر لحد ما السيرفر يخلّص.",
+            "Name, like Mom's iPhone": "الاسم، مثل موبايل البيت",
+            "Chat ID, like 123456789": "رقم المحادثة، مثل 123456789",
+            "Amount": "المبلغ",
+            "Search domain, e.g. youtube": "ابحث عن دومين، مثل youtube",
+            "Search device / IP": "ابحث عن جهاز أو IP",
+            "Enter shell command e.g. df -h, free -m, uptime, systemctl status...": "اكتب أمر، مثل df -h",
+            "Testing...": "دا يفحص…",
+            "↻": "↻",
+            "Testing... (~30s)": "دا يفحص… (30 ثانية)",
+            "Running speedtest-cli... Please wait": "دا يفحص السرعة، انتظر",
+            "Measuring bandwidth": "",
+            "Speed test completed successfully!": "خلص فحص السرعة",
+            "Speed test finished": "خلص فحص السرعة",
+            "Speed test failed": "فحص السرعة ما نجح",
+            "Pi-hole list updated": "تحدّثت القائمة",
+            "Pi-hole action failed": "ما نجحت العملية",
+            "Query search failed": "ما نجح البحث",
+            "Pi-hole paused": "الحجب واكف",
+            "Reboot server?": "تعيد تشغيل السيرفر؟",
+            "Restart the router? Internet and Wi-Fi go down for about 2-3 minutes.": "تعيد تشغيل الراوتر؟ الإنترنت والواي فاي ينقطعن 2 إلى 3 دقايق.",
+            "Restart the router, then the server 5 seconds later? Everything is down for a few minutes.": "تعيد تشغيل الراوتر وبعده السيرفر؟ كلشي يوكف كم دقيقة.",
+            "Restart the router? The internet stops for about 2-3 minutes.": "تعيد تشغيل الراوتر؟ الإنترنت ينقطع 2 إلى 3 دقايق.",
+            "Updates are installed. Reboot the server now?": "التحديثات تنصبت. تعيد تشغيل السيرفر هسه؟",
+            "System looks up to date. Check for updates anyway?": "النظام محدّث. تريد تفحص مع ذلك؟",
+            "Pi-hole is up to date. Run the updater anyway?": "Pi-hole محدّث. تشغّل التحديث مع ذلك؟",
+            "Update Pi-hole now? DNS will restart for a few seconds.": "تحدّث Pi-hole هسه؟ الـ DNS يعيد التشغيل كم ثانية.",
+            "The server did not answer.": "السيرفر ما جاوب."
+            };
+        const RX = [[/^up (.+)$/, 'شغال من $1'], [/^Ping (.+)$/, 'البنك $1'], [/^load (.+) · (.+) cores$/, 'الحمل $1 · $2 أنوية'], [/^normal (.+) to (.+)$/, 'الطبيعي $1 إلى $2'],
+            [/^(.+) GB used$/, '$1 GB مستعمل'], [/^(.+) · (.+) GB free$/, '$1 · فارغ $2 GB'], [/^Normal · limit (.+)$/, 'طبيعية · الحد $1'], [/^Hot · limit (.+)$/, 'حارة · الحد $1'],
+            [/^(\\d+)% · charging$/, '$1% · دا تشحن'], [/^(\\d+)% · on battery$/, '$1% · على البطارية'], [/^\\(peak ↓ (.+)\\)$/, '(الذروة ↓ $1)'], [/^alert (.+)$/, 'حد التنبيه $1'], [/^max (.+)$/, 'الأعلى $1'],
+            [/^\\((\\d+) samples, every (\\d+) min\\)$/, '($1 قراءة، كل $2 دقايق)'], [/^Outgoing IPv6: (.+)$/, 'عنوان الخروج: $1'], [/^Since (.+)$/, 'من $1'], [/^• Last Boot: (.+)$/, '• آخر تشغيل: $1'],
+            [/^(.+) kWh · enough for about (.+) days at (.+) a day$/, 'يكفي حوالي $2 يوم · الصرف باليوم $3 · $1 kWh'], [/^(.+) kWh · ⚠ running low: about (.+) days at (.+) a day$/, '⚠ قليل: حوالي $2 يوم · الصرف باليوم $3 · $1 kWh'],
+            [/^(.+) kWh · (.+) a day$/, '$1 kWh · $2 باليوم'], [/^(\\d+) periods? (?:is|are) waiting for the balance:$/, 'فترات تنتظر الرصيد ($1):'], [/^Balance before this period: ([\\d,.]+)(.*)$/, 'الرصيد قبل الفترة: $1'],
+            [/^(Blocked|Not blocked)(, matching search)? \\(24h\\): (.+)$/, (m, a, b, c) => (a === 'Blocked' ? 'المحجوب' : 'المسموح') + (b ? ' من نتائج البحث' : '') + ' (24 ساعة): ' + c],
+            [/^Last 30 days: (\\d+) outages, (.+) in total$/, 'آخر 30 يوم: $1 انقطاع، المجموع $2'], [/^Balance added\\. New balance: (.+)$/, 'انضاف الرصيد. الرصيد الجديد: $1'], [/^Command: (.+)$/, 'الأمر: $1'], [/^Executes command: (.+)$/, 'ينفّذ: $1'],
+            [/^: Every .*\\(([^()]+)\\)$/, ': $1'], [/^(Jelly|FTP): (active|inactive|failed|unknown)$/, (m, a, b) => a + ': ' + (AR[b] || b)],
+            [/^Enabling (.+?)(\\.\\.\\.| completed!| executed)$/, 'تفعيل $1'], [/^Disabling (.+?)(\\.\\.\\.| completed!| executed)$/, 'إيقاف $1'], [/^Starting (.+?)(\\.\\.\\.| completed!| executed)$/, 'تشغيل $1'], [/^Stopping (.+?)(\\.\\.\\.| completed!| executed)$/, 'إيقاف $1'], [/^Restarting (.+?)(\\.\\.\\.| completed!| executed)$/, 'إعادة تشغيل $1'],
+            [/^([\\u0600-\\u06FF].*?)( completed!| executed)$/, 'تم: $1']];
+        const PAREN = /\\(([^()]*[\\u0600-\\u06FF][^()]*)\\)/g;
+        function say(s) {
+            if (Object.prototype.hasOwnProperty.call(AR, s)) return AR[s];
+            for (const [r, a] of RX) if (r.test(s)) { s = s.replace(r, a); break; }
+            /* "Event Log (سجل الأحداث)": keep the Arabic half */
+            const got = [...s.matchAll(PAREN)].map(m => m[1].trim());
+            if (got.length && !/[\\u0600-\\u06FF]/.test(s.replace(PAREN, '').replace(PAREN, ''))) s = [...new Set(got)].join('، ');
+            return s.replace(/(\\d:\\d\\d(?::\\d\\d)?|\\b\\d{1,2}) ?(AM|PM)\\b/g, (m, a, b) => a + (b === 'AM' ? ' ص' : ' م'))
+                .replace(/(\\d+) h (\\d+) min\\b/g, '$1 س $2 د').replace(/(\\d+) h(?= |$)/g, '$1 س').replace(/(\\d+) min(utes?)?\\b/g, '$1 د')
+                .replace(/\\b(\\d+)d (\\d+)h\\b/g, '$1 يوم $2 س').replace(/\\b(\\d+)h (\\d+)m\\b/g, '$1 س $2 د')
+                .replace(/ — (Waiting for the balance|Entered|No generator|Cut period now)$/, (m, a) => ' — ' + (AR[a] || a));
+        }
+        function tr(n) {
+            const raw = n.nodeValue, s = raw.trim(); if (!s || s.length > 420) return;
+            const p = n.parentElement, t = p.id === 'st_yt' ? {Blocked: 'محجوب', Enabled: 'مسموح', Unknown: 'مو معروف'}[s] || s
+                : p.tagName === 'TH' && s === 'Start' ? 'البداية' : say(s);
+            if (t !== s) n.nodeValue = raw.replace(s, () => t);
+        }
+        for (const k of ['confirm', 'alert']) { const f = window[k].bind(window); window[k] = m => f(say(String(m))); }
+        const SKIP = 'script,style,pre,code,textarea,.ch-band,[data-tab=home],svg,.ev-t,.ev-d,.game-name,#query_rows td:not([colspan]),#internet_outage_rows .status-badge';
+        function walk(root) {
+            if (root.nodeType === 3) { if (root.parentElement && !root.parentElement.closest(SKIP)) tr(root); return; }
+            if (root.nodeType !== 1 || root.closest(SKIP)) return;
+            const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); let n;
+            while ((n = w.nextNode())) if (!n.parentElement.closest(SKIP)) tr(n);
+            root.querySelectorAll('[placeholder]').forEach(e => { if (AR[e.placeholder]) e.placeholder = AR[e.placeholder]; });
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            let saved = null; try { saved = localStorage.getItem('dash_tab'); } catch (e) {}
+            S.pct = $('ch_main').dataset.pct ? ltr($('ch_main').dataset.pct + '%') : ''; if (S.pct) put('ch_ph', S.pct);
+            const q = new URLSearchParams(location.search);
+            const h = location.hash.slice(1);
+            go(TABS.includes(h) ? h : h === 'query_search' || q.get('domain') || q.get('client') ? 'ph' : saved || 'home', true);
+            document.querySelectorAll('.ch-tab').forEach((b, i, all) => {
+                b.onclick = () => go(b.dataset.go);
+                b.onkeydown = e => {
+                    const d = {ArrowLeft: 1, ArrowRight: -1}[e.key]; if (!d) return;
+                    e.preventDefault(); const t = all[(i + d + all.length) % all.length]; go(t.dataset.go); t.focus();
+                };
+            });
+            window.addEventListener('hashchange', () => { const x = location.hash.slice(1); if (TABS.includes(x)) go(x, true); });
+            setInterval(speed, 4000);
+            walk(document.body);
+            new MutationObserver(ms => ms.forEach(m => m.type === 'characterData' ? walk(m.target) : m.addedNodes.forEach(walk)))
+                .observe(document.body, {childList: true, characterData: true, subtree: true});
+
+            const msg = (t, bad) => { put('hm_msg', t); $('hm_msg').style.color = bad ? '#ff9a9a' : '#8fddb4'; };
+            $('hm_save').onclick = async () => {
+                const r = target(), v = $('hm_end').value.trim(), end = gbNum(v);
+                if (!v || isNaN(end)) { msg('اكتب الرصيد أرقام بس.', true); $('hm_end').focus(); return; }
+                if (r && end > r.start + 0.0005) { msg('أعلى من الرصيد قبل الفترة. إذا شحنت، سجّله من تاب الكهرباء.', true); return; }
+                $('hm_save').disabled = true;
+                const j = await gbCall('/enter', {key: r.key, end: v, added: r.added || '', note: r.note || ''}).catch(() => ({ok: false, error: 'السيرفر ما جاوب.'}));
+                $('hm_save').disabled = false;
+                if (j.ok) $('hm_end').value = '';
+                msg(j.ok ? 'انحفظ الرصيد.' : j.error, !j.ok);
+            };
+            $('hm_end').onkeydown = e => { if (e.key === 'Enter') $('hm_save').click(); };
+            $('hm_shot').onclick = () => $('hm_file').click();
+            $('hm_file').onchange = async () => {
+                const f = $('hm_file').files[0]; if (!f) return;
+                msg('دا أقرا الصورة…');
+                try {
+                    const j = await (await fetch('/api/v1/genbal/ocr', {method: 'POST', headers: {'Content-Type': f.type || 'image/png'}, body: f})).json();
+                    if (j.ok && j.balance != null) { $('hm_end').value = j.balance; msg('لكيت الرصيد. تأكد منه واضغط سجّل.'); }
+                    else msg('ما كدرت أقرا الرصيد من الصورة. اكتبه بإيدك.', true);
+                } catch (e) { msg('ما كدرت أقرا الصورة.', true); }
+                $('hm_file').value = '';
+            };
+            const act = (id, f) => { $(id).onclick = async () => { $(id).disabled = true; try { await f(); } finally { setTimeout(() => { $(id).disabled = false; refreshData(); }, 2500); } }; };
+            act('hm_q_yt', () => { const on = S.yt === 'Blocked'; return runAction('/action/youtube_' + (on ? 'off' : 'on'), on ? 'فتح يوتيوب' : 'حجب يوتيوب'); });
+            act('hm_q_ph', () => S.ph === 'Enabled'
+                ? (confirm('توقف الحجب 5 دقايق؟') ? fetch('/pihole/pause', {method: 'POST', body: new URLSearchParams({minutes: 5})}).then(() => showToast('الحجب واكف 5 دقايق')) : null)
+                : runAction('/action/pihole_on', 'تشغيل الحجب'));
+            act('hm_q_sp', () => runInlineSpeedTest());
+            $('hm_q_dev').onclick = () => { location.href = '/usage'; };
+        });
+    })();
+    </script>
 </head>
 <body>
     <div id="refreshbar"></div>
@@ -4290,6 +4986,69 @@ function copyIp(btn) {
                 </div>
             </div>
 
+        </header>
+
+        <!-- The six channels: every tab shows its live number -->
+        <nav class="ch-band" aria-label="أقسام اللوحة">
+            <div class="ch-tabs" role="tablist">
+                <button type="button" role="tab" class="ch-tab" data-go="home"><span><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg>الرئيسية</span><b id="ch_home">…</b></button>
+                <button type="button" role="tab" class="ch-tab" data-go="net"><span><svg viewBox="0 0 24 24"><path d="M3 9a14 14 0 0118 0M6 12.5a9 9 0 0112 0M9 16a4.5 4.5 0 016 0M12 19.5v.01"/></svg>الإنترنت</span><b id="ch_net">…</b></button>
+                <button type="button" role="tab" class="ch-tab" data-go="pow"><span><svg viewBox="0 0 24 24"><path d="M13 3L5 14h6l-1 7 8-11h-6z"/></svg>الكهرباء</span><b id="ch_pow">…</b></button>
+                <button type="button" role="tab" class="ch-tab" data-go="snd"><span><svg viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 10v4"/></svg>الصوت والأحداث</span><b id="ch_snd">…</b></button>
+                <button type="button" role="tab" class="ch-tab" data-go="ph"><span><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.500-1-8-4-8-9V6z"/></svg>الحجب</span><b id="ch_ph">…</b></button>
+                <button type="button" role="tab" class="ch-tab" data-go="srv"><span><svg viewBox="0 0 24 24"><path d="M4 4h16v6H4zM4 14h16v6H4zM8 7v.01M8 17v.01"/></svg>السيرفر</span><b id="ch_srv">…</b></button>
+            </div>
+        </nav>
+
+        <main class="ch-main" id="ch_main" data-pct="{{ (phstats or {}).pct if (phstats or {}).pct is not none else '' }}">
+        <section class="section" data-tab="home" aria-label="الرئيسية">
+            <div class="hm-warn" id="hm_warn" role="status" hidden></div>
+            <div class="hm">
+                <div>
+                    <div class="hm-card">
+                        <div class="hm-k">الكهرباء هسه</div>
+                        <div class="hm-big" id="hm_pow">…</div>
+                        <div id="hm_since" style="font-size:15px;margin-bottom:10px;"></div>
+                        <div class="hm-tr"><span>الكهرباء</span><div class="hm-strip" id="hm_s_pow"></div></div>
+                        <div class="hm-tr"><span>الإنترنت</span><div class="hm-strip" id="hm_s_net"></div></div>
+                        <div class="hm-tr"><span>الصوت</span><div class="hm-strip" id="hm_s_snd"></div></div>
+                        <div class="hm-ax"><span>12 ص</span><span>6 ص</span><span>12 ظ</span><span>6 م</span><span>12 ص</span></div>
+                        <div class="hm-leg"><span><i style="background:var(--nat)"></i>وطنية <span id="hm_h_nat"></span></span><span><i style="background:var(--gen)"></i>مولدة <span id="hm_h_gen"></span></span><span><i style="background:#ff9a9a"></i>انقطاع أو صوت عالي</span></div>
+                    </div>
+                    <div class="hm-card">
+                        <h2>الإنترنت، مباشر</h2>
+                        <div id="hm_live" style="height:110px;"></div>
+                        <div class="hm-stats"><div>تنزيل<b id="hm_down">—</b></div><div>رفع<b id="hm_up">—</b></div><div>تنزيل اليوم<b id="hm_today">—</b></div><div>إشارة الفايبر<b id="hm_rx">—</b></div></div>
+                    </div>
+                    <div class="hm-card"><h2>إجراءات سريعة</h2>
+                        <div class="hm-q">
+                            <button type="button" id="hm_q_yt"><span><svg viewBox="0 0 24 24"><path d="M3 6h18v12H3zM10 9.5v5l4.500-2.5z"/></svg></span>يوتيوب<small id="hm_yt">—</small></button>
+                            <button type="button" id="hm_q_ph"><span><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.500-1-8-4-8-9V6z"/></svg></span>Pi-hole<small id="hm_ph">—</small></button>
+                            <button type="button" id="hm_q_sp"><span><svg viewBox="0 0 24 24"><path d="M4 18a9 9 0 1116 0M12 15l4-5"/></svg></span>فحص السرعة<small id="hm_sp">—</small></button>
+                            <button type="button" id="hm_q_dev"><span><svg viewBox="0 0 24 24"><path d="M5 20v-7M12 20V5M19 20v-10"/></svg></span>استهلاك الأجهزة<small>24 ساعة</small></button>
+                        </div>
+                    </div>
+                </div>
+                <div>
+                    <div class="hm-card" id="hm_gb" hidden>
+                        <h2>رصيد المولدة</h2>
+                        <div class="hm-num" id="hm_bal">…</div>
+                        <div class="hm-k" id="hm_left" style="font-size:14px;margin:2px 0 12px;"></div>
+                        <label for="hm_end" class="hm-k" style="font-size:13px;" id="hm_lbl">الرصيد هسه على العداد</label>
+                        <input type="text" id="hm_end" inputmode="decimal" autocomplete="off">
+                        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">
+                            <button type="button" class="ch-btn" id="hm_save"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>سجّل الرصيد</button>
+                            <button type="button" class="ch-btn soft" id="hm_shot"><svg viewBox="0 0 24 24"><path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4M8 12h8"/></svg>من سكرين شوت</button>
+                            <input type="file" id="hm_file" accept="image/*" style="display:none" aria-label="صورة شاشة الرصيد">
+                        </div>
+                        <div class="hm-msg" id="hm_msg" role="status" aria-live="polite"></div>
+                    </div>
+                    <div class="hm-card"><h2>آخر الأحداث</h2><div id="hm_ev"><div class="hm-k">جاي التحميل…</div></div></div>
+                </div>
+            </div>
+        </section>
+
+        <section class="section half" data-tab="net">
             <div class="speed-panel">
                 <div class="speed-grid">
                     <div class="speed-item">
@@ -4312,15 +5071,10 @@ function copyIp(btn) {
                     <span id="speedtest_btn_text">Run Speed Test</span>
                 </button>
             </div>
-        </header>
-
-        <!-- Standalone dashboard tabs -->
-        <nav class="tabs-nav" aria-label="Dashboard sections">
-            <a class="tab-btn active" href="/dashboard">⌂ Home</a>
-        </nav>
+        </section>
 
         <!-- Server IP addresses -->
-        <section class="section">
+        <section class="section" data-tab="net">
             <div class="section-header">
                 <div class="section-icon cyan">
                     <svg viewBox="0 0 24 24" fill="#0a7ea4">
@@ -4353,7 +5107,7 @@ function copyIp(btn) {
         </section>
 
         <!-- Router / ONU -->
-        <section class="section" id="router-section">
+        <section class="section" data-tab="net" id="router-section">
             <div class="section-header">
                 <div class="section-icon cyan">
                     <svg viewBox="0 0 24 24" fill="#0a7ea4">
@@ -4404,7 +5158,7 @@ function copyIp(btn) {
         </section>
 
         <!-- Event log -->
-        <section class="section" id="events-section">
+        <section class="section" data-tab="snd" id="events-section">
             <div class="section-header">
                 <div class="section-icon purple">
                     <svg viewBox="0 0 24 24" fill="#7c5cff"><path d="M13 3a9 9 0 00-9 9H1l3.9 3.9.1.1L9 12H6a7 7 0 117 7 6.9 6.9 0 01-4.9-2.1l-1.4 1.4A9 9 0 1013 3zm-1 5v5l4.3 2.5.7-1.2-3.5-2.1V8z"/></svg>
@@ -4433,10 +5187,10 @@ function copyIp(btn) {
         </section>
 
         <!-- Live Bandwidth -->
-        <section class="section">
+        <section class="section half" data-tab="net">
             <div class="section-header">
                 <div class="section-icon green">
-                    <svg viewBox="0 0 24 24" fill="#10b981">
+                    <svg viewBox="0 0 24 24" fill="#8fddb4">
                         <path d="M3 17h2v-6H3v6zm4 0h2V7H7v10zm4 0h2v-8h-2v8zm4 0h2V5h-2v12zm4 0h2v-4h-2v4z"/>
                     </svg>
                 </div>
@@ -4458,9 +5212,9 @@ function copyIp(btn) {
         </section>
 
         <!-- Power source: national grid or generator -->
-        <section class="section" id="power_section">
+        <section class="section" data-tab="pow" id="power_section">
             <div class="health-grid" style="grid-template-columns:1fr;">
-                <div class="health-card" style="--bar-color:#f59e0b;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+                <div class="health-card" style="--bar-color:#ffb07a;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
                     <div style="font-size:30px;" id="pw_icon">&#9889;</div>
                     <div style="flex:1;min-width:180px;">
                         <div class="health-label">Power source</div>
@@ -4476,8 +5230,8 @@ function copyIp(btn) {
                         <div class="health-label" style="margin:14px 0 6px;">Last 7 days, hour by hour</div>
                         <div id="pw_days"></div>
                         <div style="display:flex;gap:16px;font-size:12px;color:var(--text-muted);margin-top:8px;">
-                            <span><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:#10b981;vertical-align:-2px;"></span> National grid</span>
-                            <span><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:#f59e0b;vertical-align:-2px;"></span> Generator</span>
+                            <span><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:#a8c7ff;vertical-align:-2px;"></span> National grid</span>
+                            <span><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:#ffb07a;vertical-align:-2px;"></span> Generator</span>
                         </div>
                     </div>
                 </div>
@@ -4485,9 +5239,9 @@ function copyIp(btn) {
         </section>
 
         <!-- Generator balance: the prepaid meter, read after each cut period -->
-        <section class="section" id="genbal_section">
+        <section class="section" data-tab="pow" id="genbal_section">
             <div class="health-grid" style="grid-template-columns:1fr;">
-                <div class="health-card gb-card" style="--bar-color:#f59e0b;">
+                <div class="health-card gb-card" style="--bar-color:#ffb07a;">
                     <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
                         <div style="font-size:30px;" aria-hidden="true">&#9981;</div>
                         <div style="flex:1;min-width:180px;">
@@ -4557,7 +5311,7 @@ function copyIp(btn) {
             .gb-row select { min-width:240px; }
             .gb-row select option { color:#111; }
             .gb-btn { padding:8px 14px; border-radius:10px; border:1px solid var(--border); background:transparent; color:inherit; cursor:pointer; font-weight:700; }
-            .gb-primary { background:#f59e0b; border-color:#f59e0b; color:#fff; }
+            .gb-primary { background:#ffb07a; border-color:#ffb07a; color:#fff; }
             .gb-note:not(:empty) { margin-top:12px; padding:10px 12px; border-radius:10px; background:rgba(245,158,11,0.12); font-size:13px; }
             .gb-table { width:100%; border-collapse:collapse; font-size:13px; font-variant-numeric:tabular-nums; }
             .gb-table th, .gb-table td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); white-space:nowrap; }
@@ -4566,9 +5320,9 @@ function copyIp(btn) {
         </style>
 
         <!-- Internet doctor: where the fault is; restarts the router only on a click -->
-        <section class="section" id="doctor_section">
+        <section class="section" data-tab="net" id="doctor_section">
             <div class="health-grid" style="grid-template-columns:1fr;">
-                <div class="health-card" id="doc_card" style="--bar-color:#10b981;">
+                <div class="health-card" id="doc_card" style="--bar-color:#8fddb4;">
                     <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
                         <div style="flex:1;min-width:220px;">
                             <div class="health-label">Internet doctor</div>
@@ -4576,7 +5330,7 @@ function copyIp(btn) {
                             <div id="doc_advice" style="font-size:13px;color:var(--text-muted);"></div>
                         </div>
                         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                            <button type="button" id="doc_restart" onclick="docRestart()" style="display:none;padding:8px 14px;border-radius:10px;border:0;background:#dc2626;color:#fff;cursor:pointer;font-weight:700;">Restart router</button>
+                            <button type="button" id="doc_restart" onclick="docRestart()" style="display:none;padding:8px 14px;border-radius:10px;border:0;background:#ff9a9a;color:#fff;cursor:pointer;font-weight:700;">Restart router</button>
                             <button type="button" id="doc_check" onclick="docCheck()" style="padding:8px 14px;border-radius:10px;border:1px solid var(--border);background:transparent;cursor:pointer;font-weight:700;">Check now</button>
                             <a href="/internet-report.pdf" target="_blank" rel="noopener" style="padding:8px 14px;border-radius:10px;border:1px solid var(--border);font-weight:700;text-decoration:none;color:inherit;">PDF report</a>
                         </div>
@@ -4588,15 +5342,15 @@ function copyIp(btn) {
         </section>
 
         <!-- Sound level: the server microphone, level only, no audio -->
-        <section class="section" id="sound_section">
+        <section class="section" data-tab="snd" id="sound_section">
             <div class="section-header">
                 <div class="section-icon green">
-                    <svg viewBox="0 0 24 24" fill="#8b5cf6"><path d="M7 18h2V6H7v12zm4 4h2V2h-2v20zm-8-8h2v-4H3v4zm12 4h2V6h-2v12zm4-8v4h2v-4h-2z"/></svg>
+                    <svg viewBox="0 0 24 24" fill="#a8c7ff"><path d="M7 18h2V6H7v12zm4 4h2V2h-2v20zm-8-8h2v-4H3v4zm12 4h2V6h-2v12zm4-8v4h2v-4h-2z"/></svg>
                 </div>
                 <h2 class="section-title">Sound Level <span id="snd_state" style="font-size:12px;color:var(--text-muted);font-weight:600;"></span></h2>
             </div>
             <div class="health-grid" style="grid-template-columns:1fr;">
-                <div class="health-card" style="--bar-color:#8b5cf6;">
+                <div class="health-card" style="--bar-color:#a8c7ff;">
                     <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;">
                         <div class="health-value" id="snd_now" style="font-variant-numeric:tabular-nums;">&#8226;&#8226;&#8226;</div>
                         <div id="snd_vs" style="font-weight:700;font-size:13px;"></div>
@@ -4607,9 +5361,9 @@ function copyIp(btn) {
                     <div class="health-label" style="margin-top:14px;">Last 24 hours (per minute: loudest second and average)</div>
                     <canvas id="snd_day" style="width:100%;height:200px;display:block;margin-top:6px;"></canvas>
                     <div style="display:flex;gap:16px;font-size:12px;color:var(--text-muted);margin-top:6px;flex-wrap:wrap;">
-                        <span><span style="display:inline-block;width:14px;height:3px;background:#f59e0b;vertical-align:middle;"></span> Loudest second</span>
-                        <span><span style="display:inline-block;width:14px;height:3px;background:#8b5cf6;vertical-align:middle;"></span> Average</span>
-                        <span><span style="display:inline-block;width:14px;height:3px;background:#ef4444;vertical-align:middle;"></span> Alert threshold</span>
+                        <span><span style="display:inline-block;width:14px;height:3px;background:#ffb07a;vertical-align:middle;"></span> Loudest second</span>
+                        <span><span style="display:inline-block;width:14px;height:3px;background:#a8c7ff;vertical-align:middle;"></span> Average</span>
+                        <span><span style="display:inline-block;width:14px;height:3px;background:#ff9a9a;vertical-align:middle;"></span> Alert threshold</span>
                         <span id="snd_day_hover" style="margin-left:auto;font-variant-numeric:tabular-nums;"></span>
                     </div>
                     <div class="health-label" style="margin-top:18px;">Who was loud today <span style="text-transform:none;font-weight:500;">(voice pitch and a local AI sound model, a rough guide)</span></div>
@@ -4622,7 +5376,7 @@ function copyIp(btn) {
         </section>
 
         <!-- Network Quota & Total Traffic Tracker -->
-        <section class="section" style="padding:16px 20px;">
+        <section class="section" data-tab="net" style="padding:16px 20px;">
             <div class="section-header" style="margin-bottom:12px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
                 <div style="display:flex; align-items:center; gap:10px;">
                     <div class="section-icon cyan" style="background:rgba(6,182,212,0.15);color:#0a7ea4;width:32px;height:32px;font-size:16px;">
@@ -4639,15 +5393,15 @@ function copyIp(btn) {
                 </a>
             </div>
             <div class="health-grid" style="grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom:14px;">
-                <div class="health-card" style="--bar-color: #06b6d4; padding:12px 14px;">
+                <div class="health-card" style="--bar-color: #8fd3e8; padding:12px 14px;">
                     <div class="health-label" style="font-size:11px;">&#8595; Total RX</div>
                     <div class="health-value" id="quota_rx" style="color:#0a7ea4; font-size:16px; font-weight:700;">{{ net_quota.total_rx }}</div>
                 </div>
-                <div class="health-card" style="--bar-color: #3b82f6; padding:12px 14px;">
+                <div class="health-card" style="--bar-color: #a8c7ff; padding:12px 14px;">
                     <div class="health-label" style="font-size:11px;">&#8593; Total TX</div>
                     <div class="health-value" id="quota_tx" style="color:#2b44d4; font-size:16px; font-weight:700;">{{ net_quota.total_tx }}</div>
                 </div>
-                <div class="health-card" style="--bar-color: #10b981; padding:12px 14px;">
+                <div class="health-card" style="--bar-color: #8fddb4; padding:12px 14px;">
                     <div class="health-label" style="font-size:11px;">📊 Combined</div>
                     <div class="health-value" id="quota_total" style="color:#0b8550; font-size:16px; font-weight:700;">{{ net_quota.total_combined }}</div>
                 </div>
@@ -4711,17 +5465,17 @@ function copyIp(btn) {
                         <canvas id="traffic_chart_canvas" width="220" height="130" style="width:220px; height:130px; display:block;"></canvas>
                         <div style="text-align:left; font-size:12px; display:flex; flex-direction:column; gap:6px;">
                             <div style="display:flex; align-items:center; gap:8px;">
-                                <span style="width:12px; height:12px; background:#06b6d4; border-radius:3px; box-shadow:0 0 8px #06b6d4;"></span>
+                                <span style="width:12px; height:12px; background:#8fd3e8; border-radius:3px; box-shadow:0 0 8px #8fd3e8;"></span>
                                 <span style="color:var(--text-secondary);">Download (RX):</span>
                                 <strong id="gauge_rx_text" style="color:#0a7ea4;">0 B (0%)</strong>
                             </div>
                             <div style="display:flex; align-items:center; gap:8px;">
-                                <span style="width:12px; height:12px; background:#3b82f6; border-radius:3px; box-shadow:0 0 8px #3b82f6;"></span>
+                                <span style="width:12px; height:12px; background:#a8c7ff; border-radius:3px; box-shadow:0 0 8px #a8c7ff;"></span>
                                 <span style="color:var(--text-secondary);">Upload (TX):</span>
                                 <strong id="gauge_tx_text" style="color:#2b44d4;">0 B (0%)</strong>
                             </div>
                             <div style="display:flex; align-items:center; gap:8px; margin-top:4px; border-top:1px solid var(--border); pt:6px;">
-                                <span style="width:12px; height:12px; background:#10b981; border-radius:3px; box-shadow:0 0 8px #10b981;"></span>
+                                <span style="width:12px; height:12px; background:#8fddb4; border-radius:3px; box-shadow:0 0 8px #8fddb4;"></span>
                                 <span style="color:var(--text-secondary);">Combined Total:</span>
                                 <strong id="gauge_total_text" style="color:#0b8550;">0 B</strong>
                             </div>
@@ -4732,7 +5486,7 @@ function copyIp(btn) {
         </section>
 
         <!-- Service Controls -->
-        <section class="section">
+        <section class="section" data-tab="ph srv">
             <div class="section-header">
                 <div class="section-icon blue">
                     <svg viewBox="0 0 24 24" fill="var(--primary)">
@@ -4744,9 +5498,9 @@ function copyIp(btn) {
 
             <div class="services-grid">
                 <!-- YouTube Block -->
-                <div class="service-card">
+                <div class="service-card" data-tab="ph">
                     <div class="service-icon youtube">
-                        <svg viewBox="0 0 24 24" fill="#ef4444">
+                        <svg viewBox="0 0 24 24" fill="#ff9a9a">
                             <path d="M19.615 3.184c-3.604-.246-11.631-.245-15.23 0-3.897.266-4.356 2.62-4.385 8.816.029 6.185.484 8.549 4.385 8.816 3.6.245 11.626.246 15.23 0 3.897-.266 4.356-2.62 4.385-8.816-.029-6.185-.484-8.549-4.385-8.816zm-10.615 12.816v-8l8 3.993-8 4.007z"/>
                         </svg>
                     </div>
@@ -4761,9 +5515,9 @@ function copyIp(btn) {
                 </div>
 
                 <!-- Pi-hole -->
-                <div class="service-card pihole-card">
+                <div class="service-card pihole-card" data-tab="ph">
                     <div class="service-icon pihole">
-                        <svg viewBox="0 0 24 24" fill="#8b5cf6">
+                        <svg viewBox="0 0 24 24" fill="#a8c7ff">
                             <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/>
                         </svg>
                     </div>
@@ -4789,9 +5543,9 @@ function copyIp(btn) {
                 </div>
 
                 <!-- VPN -->
-                <div class="service-card">
+                <div class="service-card" data-tab="srv">
                     <div class="service-icon vpn">
-                        <svg viewBox="0 0 24 24" fill="#3b82f6">
+                        <svg viewBox="0 0 24 24" fill="#a8c7ff">
                             <path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/>
                         </svg>
                     </div>
@@ -4806,9 +5560,9 @@ function copyIp(btn) {
                 </div>
 
                 <!-- Telegram Bot -->
-                <div class="service-card">
+                <div class="service-card" data-tab="srv">
                     <div class="service-icon bot">
-                        <svg viewBox="0 0 24 24" fill="#10b981">
+                        <svg viewBox="0 0 24 24" fill="#8fddb4">
                             <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69.01-.03.01-.14-.07-.2-.08-.06-.19-.04-.27-.02-.12.03-1.99 1.27-5.61 3.73-.53.36-1.01.53-1.45.52-.48-.01-1.4-.27-2.08-.49-.83-.27-1.49-.42-1.43-.88.03-.24.37-.49 1.02-.74 3.78-1.45 6.29-2.42 7.48-3.01 3.65-1.79 4.41-2.11 4.93-2.15.13-.01.42.04.56.27.12.2.13.46.08.58-.04.12-.06.19-.07.28z"/>
                         </svg>
                     </div>
@@ -4824,9 +5578,9 @@ function copyIp(btn) {
                 </div>
 
                 <!-- Jellyfin & FTP Media Bot Style -->
-                <div class="service-card">
+                <div class="service-card" data-tab="srv">
                     <div class="service-icon media">
-                        <svg viewBox="0 0 24 24" fill="#f59e0b">
+                        <svg viewBox="0 0 24 24" fill="#ffb07a">
                             <path d="M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4h-4z"/>
                         </svg>
                     </div>
@@ -4844,7 +5598,7 @@ function copyIp(btn) {
                 </div>
 
                 <!-- Tailscale -->
-                <div class="service-card">
+                <div class="service-card" data-tab="srv">
                     <div class="service-icon mesh">
                         <svg viewBox="0 0 24 24" fill="#ec4899">
                             <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/>
@@ -4864,10 +5618,10 @@ function copyIp(btn) {
         </section>
 
         <!-- Pi-hole Statistics -->
-        <section class="section">
+        <section class="section" data-tab="ph">
             <div class="section-header">
                 <div class="section-icon purple">
-                    <svg viewBox="0 0 24 24" fill="#8b5cf6">
+                    <svg viewBox="0 0 24 24" fill="#a8c7ff">
                         <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/>
                     </svg>
                 </div>
@@ -4898,10 +5652,10 @@ function copyIp(btn) {
         </section>
 
         <!-- Pi-hole Top Lists -->
-        <section class="section">
+        <section class="section" data-tab="ph">
             <div class="section-header">
                 <div class="section-icon purple">
-                    <svg viewBox="0 0 24 24" fill="#8b5cf6">
+                    <svg viewBox="0 0 24 24" fill="#a8c7ff">
                         <path d="M3 9h2V7H3v2zm0 4h2v-2H3v2zm0 4h2v-2H3v2zm4 0h14v-2H7v2zm0-4h14v-2H7v2zm0-6v2h14V7H7z"/>
                     </svg>
                 </div>
@@ -4941,7 +5695,7 @@ function copyIp(btn) {
         </section>
 
         <!-- Recent DNS Query Search -->
-        <section class="section">
+        <section class="section" data-tab="ph">
             <div class="section-header">
                 <div class="section-icon blue">
                     <svg viewBox="0 0 24 24" fill="var(--primary)">
@@ -4989,10 +5743,10 @@ function copyIp(btn) {
 
         {% if docker is not none %}
         <!-- Docker Containers Manager -->
-        <section class="section">
+        <section class="section" data-tab="srv">
             <div class="section-header">
                 <div class="section-icon" style="background:rgba(59,130,246,0.15);">
-                    <svg viewBox="0 0 24 24" fill="#3b82f6" width="20" height="20"><path d="M4 19h16v2H4zm16-6h-2.14l-.45-1.35c-.24-.71-.92-1.2-1.71-1.2h-7.4c-.79 0-1.47.49-1.71 1.2L6.14 13H4c-1.1 0-2 .9-2 2v3c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2v-3c0-1.1-.9-2-2-2zm-2.5 1.5c.28 0 .5.22.5.5s-.22.5-.5.5-.5-.22-.5-.5.22-.5.5-.5zM6.5 15c.28 0 .5.22.5.5s-.22.5-.5.5-.5-.22-.5-.5.22-.5.5-.5zM12 2L9.5 4.5h5L12 2zm2 7H10V7h4v2z"/></svg>
+                    <svg viewBox="0 0 24 24" fill="#a8c7ff" width="20" height="20"><path d="M4 19h16v2H4zm16-6h-2.14l-.45-1.35c-.24-.71-.92-1.2-1.71-1.2h-7.4c-.79 0-1.47.49-1.71 1.2L6.14 13H4c-1.1 0-2 .9-2 2v3c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2v-3c0-1.1-.9-2-2-2zm-2.5 1.5c.28 0 .5.22.5.5s-.22.5-.5.5-.5-.22-.5-.5.22-.5.5-.5zM6.5 15c.28 0 .5.22.5.5s-.22.5-.5.5-.5-.22-.5-.5.22-.5.5-.5zM12 2L9.5 4.5h5L12 2zm2 7H10V7h4v2z"/></svg>
                 </div>
                 <h2 class="section-title">Docker Containers Manager</h2>
             </div>
@@ -5021,10 +5775,10 @@ function copyIp(btn) {
         {% endif %}
 
         <!-- Sub Control -->
-        <section class="section">
+        <section class="section" data-tab="ph">
             <div class="section-header">
                 <div class="section-icon purple">
-                    <svg viewBox="0 0 24 24" fill="#8b5cf6">
+                    <svg viewBox="0 0 24 24" fill="#a8c7ff">
                         <path d="M4 8h4V4H4v4zm6 12h4v-4h-4v4zm-6 0h4v-4H4v4zm0-6h4v-4H4v4zm6 0h4v-4h-4v4zm6-10v4h4V4h-4zm-6 4h4V4h-4v4zm6 6h4v-4h-4v4zm0 6h4v-4h-4v4z"/>
                     </svg>
                 </div>
@@ -5038,7 +5792,7 @@ function copyIp(btn) {
                         <div class="service-name">{{g.name}}</div>
                         <div class="service-status">
                             <span class="status-badge {{'off' if g.enabled=='1' else 'on'}}">
-                                {{'Blocked' if g.enabled=='1' else 'Active'}}
+                                {{'Blocked' if g.enabled=='1' else 'Allowed'}}
                             </span>
                         </div>
                         <div class="service-actions">
@@ -5052,7 +5806,7 @@ function copyIp(btn) {
         </section>
 
         <!-- Recent Speed Tests -->
-        <section class="section">
+        <section class="section" data-tab="net">
             <div class="section-header">
                 <div class="section-icon blue">
                     <svg viewBox="0 0 24 24" fill="var(--primary)">
@@ -5085,11 +5839,11 @@ function copyIp(btn) {
         </section>
 
         <!-- Resources Health (live, refreshed with /api/quick-status) -->
-        <section class="section">
+        <section class="section" data-tab="srv">
             <div class="section-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
                 <div style="display:flex; align-items:center; gap:12px;">
                     <div class="section-icon green">
-                        <svg viewBox="0 0 24 24" fill="#10b981">
+                        <svg viewBox="0 0 24 24" fill="#8fddb4">
                             <path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM9 17H7v-7h2v7zm4 0h-2V7h2v10zm4 0h-2v-4h2v4z"/>
                         </svg>
                     </div>
@@ -5143,7 +5897,7 @@ function copyIp(btn) {
         </section>
 
         <!-- v7.4 Tailscale Structured Table & Active Controls -->
-        <section class="section" style="border:1px solid rgba(236,72,153,0.3); background:linear-gradient(135deg, rgba(15,23,42,0.8), rgba(3,7,18,0.95)); box-shadow:0 0 40px rgba(236,72,153,0.07);">
+        <section class="section" data-tab="srv" style="border:1px solid rgba(236,72,153,0.3); background:linear-gradient(135deg, rgba(15,23,42,0.8), rgba(3,7,18,0.95)); box-shadow:0 0 40px rgba(236,72,153,0.07);">
             <div class="section-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
                 <div style="display:flex; align-items:center; gap:12px;">
                     <div class="section-icon mesh" style="background:rgba(236,72,153,0.15); color:#c2185b; box-shadow:0 0 15px rgba(236,72,153,0.3);">
@@ -5194,7 +5948,7 @@ function copyIp(btn) {
         </section>
 
         <!-- v7.0 Cyberpunk Nexus: Interactive Web Terminal / Command Runner -->
-        <section class="section" style="border:1px solid rgba(56,189,248,0.3); background:linear-gradient(135deg, rgba(15,23,42,0.8), rgba(3,7,18,0.95)); box-shadow:0 0 40px rgba(56,189,248,0.07);">
+        <section class="section" data-tab="srv" style="border:1px solid rgba(56,189,248,0.3); background:linear-gradient(135deg, rgba(15,23,42,0.8), rgba(3,7,18,0.95)); box-shadow:0 0 40px rgba(56,189,248,0.07);">
             <div class="section-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
                 <div style="display:flex; align-items:center; gap:12px;">
                     <div class="section-icon cyan" style="background:rgba(56,189,248,0.15); color:#0a7ea4; box-shadow:0 0 15px rgba(56,189,248,0.3);">
@@ -5225,11 +5979,11 @@ function copyIp(btn) {
 
 
         <!-- Cron Jobs Section -->
-        <section class="section">
+        <section class="section" data-tab="srv">
             <div class="section-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
                 <div style="display:flex; align-items:center; gap:12px;">
                     <div class="section-icon purple">
-                        <svg viewBox="0 0 24 24" fill="#8b5cf6">
+                        <svg viewBox="0 0 24 24" fill="#a8c7ff">
                             <path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z"/>
                         </svg>
                     </div>
@@ -5523,8 +6277,8 @@ function copyIp(btn) {
                 if (total > 0) {
                     // RX arc (Cyan)
                     const rxAngle = Math.PI + (rx / total) * Math.PI;
-                    ctx.strokeStyle = '#06b6d4';
-                    ctx.shadowColor = '#06b6d4';
+                    ctx.strokeStyle = '#8fd3e8';
+                    ctx.shadowColor = '#8fd3e8';
                     ctx.shadowBlur = 10;
                     ctx.beginPath();
                     ctx.arc(cx, cy, radius, Math.PI, rxAngle);
@@ -5532,8 +6286,8 @@ function copyIp(btn) {
 
                     // TX arc (Blue)
                     if (tx > 0) {
-                        ctx.strokeStyle = '#3b82f6';
-                        ctx.shadowColor = '#3b82f6';
+                        ctx.strokeStyle = '#a8c7ff';
+                        ctx.shadowColor = '#a8c7ff';
                         ctx.shadowBlur = 10;
                         ctx.beginPath();
                         ctx.arc(cx, cy, radius, rxAngle, 2 * Math.PI);
@@ -5570,10 +6324,10 @@ function copyIp(btn) {
         </script>
 
         <!-- Web Deployer Section -->
-        <section class="section">
+        <section class="section" data-tab="srv">
             <div class="section-header">
                 <div class="section-icon green">
-                    <svg viewBox="0 0 24 24" fill="#10b981">
+                    <svg viewBox="0 0 24 24" fill="#8fddb4">
                         <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93s3.05-7.44 7-7.93v15.86zm2-15.86c1.03.52 2 1.34 2.76 2.39H17V5.08l-2.35 1.55c-1.55-1.01-3.4-1.56-5.32-1.56C7.79 5.07 5 7.86 5 11.4s2.79 6.33 6.33 6.33c1.92 0 3.77-.55 5.32-1.56l2.35 1.55v-2.05c-.76 1.05-1.73 1.87-2.76 2.39v.01z"/>
                     </svg>
                 </div>
@@ -5586,7 +6340,7 @@ function copyIp(btn) {
                         <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:6px;font-weight:600;">GitHub Repository URL:</label>
                         <input type="text" name="repo_url" value="{{ repo_url }}" style="width:100%;padding:10px 14px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;font-size:13px;outline:none;" required>
                     </div>
-                    <button type="submit" class="action-btn restart" style="width:100%;justify-content:center;background:linear-gradient(135deg,#10b981,#059669);border:none;padding:12px;font-weight:700;color:#fff;cursor:pointer;border-radius:8px;display:flex;align-items:center;gap:8px;">
+                    <button type="submit" class="action-btn restart" style="width:100%;justify-content:center;background:linear-gradient(135deg,#8fddb4,#059669);border:none;padding:12px;font-weight:700;color:#fff;cursor:pointer;border-radius:8px;display:flex;align-items:center;gap:8px;">
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
                             <path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM19 18H6c-2.21 0-4-1.79-4-4 0-2.05 1.53-3.76 3.56-3.97l1.07-.11.5-.95C8.08 7.14 9.94 6 12 6c2.62 0 4.88 1.86 5.39 4.43l.3 1.5 1.53.11c1.56.1 2.78 1.39 2.78 2.96 0 1.65-1.35 3-3 3zM8 13h2.55v3h2.9v-3H16l-4-4-4 4z"/>
                         </svg>
@@ -5597,10 +6351,10 @@ function copyIp(btn) {
         </section>
 
         <!-- System Actions -->
-        <section class="section">
+        <section class="section" data-tab="srv">
             <div class="section-header">
                 <div class="section-icon blue">
-                    <svg viewBox="0 0 24 24" fill="#3b82f6">
+                    <svg viewBox="0 0 24 24" fill="#a8c7ff">
                         <path d="M19.14 12.94c.04-.31.06-.63.06-.94 0-.31-.02-.63-.06-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/>
                     </svg>
                 </div>
@@ -5660,7 +6414,7 @@ function copyIp(btn) {
         </section>
 
         <!-- Internet outage history -->
-        <section class="section" id="internet_outages_section" style="margin-top:24px;">
+        <section class="section" data-tab="net" id="internet_outages_section" style="margin-top:24px;">
             <div class="section-header">
                 <div>
                     <div class="section-kicker">NETWORK RELIABILITY</div>
@@ -5690,6 +6444,8 @@ function copyIp(btn) {
                 <div style="margin-top:12px;color:var(--text-muted);font-size:12px;">الفحص يعمل في الخلفية كل 15 ثانية، والسجل محفوظ على القرص ويستمر بعد إعادة تشغيل السيرفر.</div>
             </div>
         </section>
+
+        </main>
 
         <!-- Footer -->
         <footer class="footer" id="dash_footer">
@@ -5899,7 +6655,7 @@ function copyIp(btn) {
         // Lightweight local refresh: never reload the full dashboard. This keeps
         // the UI responsive when the WAN is down or a service is slow.
         function statusBadge(value){
-            const active = ['active','Enabled','online','Online'].includes(String(value));
+            const active = ['active','Enabled','online','Online','مكتمل'].includes(String(value));
             return '<span class="status-badge ' + (active ? 'on' : 'off') + '">' + escapeHtml(value || 'unknown') + '</span>';
         }
         function updateOutageRows(outages){
@@ -6026,7 +6782,7 @@ function copyIp(btn) {
                         if(_rxH.length > _NPTS) _rxH.shift();
                         if(_txH.length > _NPTS) _txH.shift();
                         drawSpark('bw_down_spark', _rxH, '#7fb0ff');
-                        drawSpark('bw_up_spark', _txH, '#10b981');
+                        drawSpark('bw_up_spark', _txH, '#8fddb4');
                     }
                 }
                 _lastNet = d;
@@ -6049,7 +6805,7 @@ function copyIp(btn) {
             ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = getComputedStyle(document.body).getPropertyValue('--text-muted') || '#888';
             ctx.strokeStyle = 'rgba(128,128,128,0.18)'; ctx.lineWidth = 1;
             [-60,-40,-20].forEach(v => { ctx.beginPath(); ctx.moveTo(padL, Y(v)); ctx.lineTo(w, Y(v)); ctx.stroke(); ctx.fillText(v + ' dB', 0, Y(v)+4); });
-            ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 1.5; ctx.setLineDash([5,4]);
+            ctx.strokeStyle = '#ff9a9a'; ctx.lineWidth = 1.5; ctx.setLineDash([5,4]);
             ctx.beginPath(); ctx.moveTo(padL, Y(_sndThr)); ctx.lineTo(w, Y(_sndThr)); ctx.stroke(); ctx.setLineDash([]);
             return Y;
         }
@@ -6069,7 +6825,7 @@ function copyIp(btn) {
             const Y = sndAxes(g, padL, padB);
             const X = t => padL + (t - x0)/120*(g.w - padL);
             const pts = _sndLive.filter(p => p[0] >= x0).map(p => Object.assign([p[0], p[1]], {gap: 5}));
-            sndLine(g.ctx, pts, X, Y, '#8b5cf6', 2);
+            sndLine(g.ctx, pts, X, Y, '#a8c7ff', 2);
         }
         function drawSndDay(){
             const g = sndCanvas('snd_day'); if(!g) return;
@@ -6082,8 +6838,8 @@ function copyIp(btn) {
                 ctx.fillText(lbl, Math.min(g.w-30, X(k)-15), g.h-3);
             }
             const pts = _sndDay.filter(p => p[0] >= x0);
-            sndLine(ctx, pts.map(p => Object.assign([p[0]+30, p[2]], {gap: 180})), X, Y, '#8b5cf6', 1.5);
-            sndLine(ctx, pts.map(p => Object.assign([p[0]+30, p[1]], {gap: 180})), X, Y, '#f59e0b', 1.5);
+            sndLine(ctx, pts.map(p => Object.assign([p[0]+30, p[2]], {gap: 180})), X, Y, '#a8c7ff', 1.5);
+            sndLine(ctx, pts.map(p => Object.assign([p[0]+30, p[1]], {gap: 180})), X, Y, '#ffb07a', 1.5);
             if(_sndDayHover){
                 const hx = X(_sndDayHover[0]+30);
                 ctx.strokeStyle = 'rgba(128,128,128,0.6)'; ctx.lineWidth = 1;
@@ -6100,7 +6856,7 @@ function copyIp(btn) {
             if(typeof d.level === 'number'){
                 const over = d.level >= _sndThr;
                 now.textContent = d.level.toFixed(0) + ' dB';
-                now.style.color = over ? '#ef4444' : '#10b981';
+                now.style.color = over ? '#ff9a9a' : '#8fddb4';
                 vs.textContent = over ? 'Above the threshold' : 'Below the threshold';
                 vs.style.color = now.style.color;
             }
@@ -6136,7 +6892,7 @@ function copyIp(btn) {
             c.addEventListener('mouseleave', () => { _sndDayHover = null; document.getElementById('snd_day_hover').textContent = ''; drawSndDay(); });
             window.addEventListener('resize', () => { drawSndLive(); drawSndDay(); });
         })();
-        const VC = {man:['Father','man voice','#3b82f6'], woman:['Mother','woman voice','#ec4899'], child:['Children','son or daughter','#f59e0b'], other:['Other sounds','not a voice','#94a3b8']};
+        const VC = {man:['Father','man voice','#a8c7ff'], woman:['Mother','woman voice','#ec4899'], child:['Children','son or daughter','#ffb07a'], other:['Other sounds','not a voice','#94a3b8']};
         async function pollVoices(){
             if(document.hidden) return;
             try{
@@ -6152,7 +6908,7 @@ function copyIp(btn) {
                     + (d.ai ? '' : ' <span style="opacity:.7">(sound naming model not installed)</span>') : '';
                 const days = d.days.slice(-7);
                 document.getElementById('vc_week').innerHTML = '<table style="border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;"><tr><th style="text-align:left;padding:3px 6px;color:var(--text-muted);font-weight:600;">Last 7 days</th>'
-                    + days.map(x => '<th style="padding:3px 6px;color:var(--text-muted);font-weight:600;">'+new Date(x.day+'T00:00').toLocaleDateString(undefined,{weekday:'short',day:'numeric'})+'</th>').join('') + '</tr>'
+                    + days.map(x => '<th style="padding:3px 6px;color:var(--text-muted);font-weight:600;">'+new Date(x.day+'T00:00').toLocaleDateString('ar-IQ-u-nu-latn',{weekday:'short',day:'numeric'})+'</th>').join('') + '</tr>'
                     + Object.keys(VC).map(g => '<tr><td style="padding:3px 6px;"><span style="display:inline-block;width:8px;height:8px;border-radius:4px;background:'+VC[g][2]+';margin-right:6px;"></span>'+VC[g][0]+'</td>'
                         + days.map(x => '<td style="text-align:center;padding:3px 6px;">'+(x.counts[g]||0)+'</td>').join('') + '</tr>').join('') + '</table>';
                 const ev = d.events || [];
@@ -6161,7 +6917,7 @@ function copyIp(btn) {
                     const v = VC[e.group] || VC.other;
                     const name = e.group === 'other' && e.label ? e.label : v[0];
                     return '<div style="display:flex;gap:10px;align-items:center;padding:5px 0;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums;">'
-                        + '<span style="width:44px;color:var(--text-muted);">'+hh+'</span>'
+                        + '<span style="width:64px;color:var(--text-muted);">'+hh+'</span>'
                         + '<span style="width:150px;font-weight:700;color:'+v[2]+';">'+name+'</span>'
                         + '<span>'+e.db+' dB · '+e.secs+' s'+(e.pitch ? ' · '+e.pitch+' Hz' : '')+'</span>'
                         + (e.clip ? '<button title="Play the real sound" style="margin-left:auto;cursor:pointer;border:1px solid var(--border);background:transparent;color:var(--text);border-radius:8px;padding:1px 9px;" onclick="playClip('+e.clip+')">&#9654;</button>' : '')
@@ -6176,7 +6932,7 @@ function copyIp(btn) {
             const hm = t.toLocaleTimeString('en-US', {hour:'numeric', minute:'2-digit'});
             if (t.toDateString() === now.toDateString()) return hm;
             const y = new Date(now); y.setDate(now.getDate()-1);
-            return (t.toDateString() === y.toDateString() ? 'yesterday ' : t.toLocaleDateString('en-GB',{day:'numeric',month:'short'}) + ' ') + hm;
+            return (t.toDateString() === y.toDateString() ? 'yesterday ' : t.toLocaleDateString('ar-IQ-u-nu-latn',{day:'numeric',month:'short'}) + ' ') + hm;
         }
         function pwApply(d){
             if(!d || !d.ok) return;
@@ -6188,8 +6944,8 @@ function copyIp(btn) {
             document.getElementById('pw_since').textContent = since;
             ['national','generator'].forEach(k => {
                 const b = document.getElementById('pw_b_'+k);
-                b.style.background = d.source === k ? '#f59e0b' : 'transparent';
-                b.style.color = d.source === k ? '#fff' : '';
+                b.style.background = d.source === k ? (k === 'national' ? '#a8c7ff' : '#ffb07a') : 'transparent';
+                b.style.color = d.source === k ? '#10203f' : '';
             });
         }
         async function pollPower(){
@@ -6208,12 +6964,12 @@ function copyIp(btn) {
                         + '<div style="font-size:13px;margin-top:4px;">National grid <b>'+pwDur(t.national)+'</b></div>'
                         + '<div style="font-size:13px;">Generator <b>'+pwDur(t.generator)+'</b></div></div>'; }).join('');
                 document.getElementById('pw_days').innerHTML = d.days.slice(-7).reverse().map(x => {
-                    const name = new Date(x.day+'T00:00').toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'});
-                    const bars = x.parts.map(p => '<span title="'+(p.source==='national'?'National grid':'Generator')+' '+pwDur(p.to-p.from)+'" style="position:absolute;top:0;bottom:0;left:'+(p.from/864)+'%;width:'+((p.to-p.from)/864)+'%;background:'+(p.source==='national'?'#10b981':'#f59e0b')+';"></span>').join('');
+                    const name = new Date(x.day+'T00:00').toLocaleDateString('ar-IQ-u-nu-latn',{weekday:'short',day:'numeric',month:'numeric'});
+                    const bars = x.parts.map(p => '<span title="'+(p.source==='national'?'National grid':'Generator')+' '+pwDur(p.to-p.from)+'" style="position:absolute;top:0;bottom:0;left:'+(p.from/864)+'%;width:'+((p.to-p.from)/864)+'%;background:'+(p.source==='national'?'#a8c7ff':'#ffb07a')+';"></span>').join('');
                     return '<div style="display:flex;align-items:center;gap:10px;font-size:12px;padding:3px 0;font-variant-numeric:tabular-nums;"><span style="width:78px;color:var(--text-muted);">'+name+'</span>'
                         + '<span style="position:relative;flex:1;height:16px;border-radius:5px;overflow:hidden;background:rgba(128,128,128,0.15);">'+bars+'</span>'
                         + '<span style="width:150px;text-align:right;">Generator <b>'+pwDur(x.generator)+'</b></span></div>';
-                }).join('') + '<div style="display:flex;gap:10px;font-size:11px;color:var(--text-muted);"><span style="width:78px;"></span><span style="flex:1;display:flex;justify-content:space-between;"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></span><span style="width:150px;"></span></div>';
+                }).join('') + '<div style="display:flex;gap:10px;font-size:11px;color:var(--text-muted);"><span style="width:78px;"></span><span style="flex:1;display:flex;justify-content:space-between;direction:ltr;"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></span><span style="width:150px;"></span></div>';
             }catch(e){}
         }
         setInterval(pollPowerReport, 60000); pollPowerReport();
@@ -6229,9 +6985,9 @@ function copyIp(btn) {
         const GB_STATUS = {done: 'Entered', off: 'No generator', pending: 'Waiting for the balance', now: 'Cut period now', upcoming: 'Next'};
         function gbFmt(x){ return x == null ? '—' : Number(x).toLocaleString('en-US', {maximumFractionDigits: 3}); }
         function gbNum(s){ return Number(String(s).replace(/[٠-٩]/g, c => c.charCodeAt(0) - 0x660).replace(/[٬,]/g, '').replace(/٫/g, '.').trim()); }
-        function gbDay(day, opts){ return new Date(day + 'T00:00').toLocaleDateString('en-GB', opts || {weekday: 'short', day: 'numeric', month: 'short'}); }
+        function gbDay(day, opts){ return new Date(day + 'T00:00').toLocaleDateString('ar-IQ-u-nu-latn', opts || {weekday: 'short', day: 'numeric', month: 'numeric'}); }
         function gbPeriod(r){ return gbDay(r.day) + ' · ' + t12(r.from) + '–' + t12(r.to); }
-        function gbMsg(t, err){ const m = document.getElementById('gb_msg'); m.textContent = t || ''; m.style.color = err ? '#dc2626' : 'var(--text-muted)'; }
+        function gbMsg(t, err){ const m = document.getElementById('gb_msg'); m.textContent = t || ''; m.style.color = err ? '#ff9a9a' : 'var(--text-muted)'; }
         function gbCall(path, body){
             const opts = body ? {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {cache: 'no-store', credentials: 'same-origin'};
             return fetch('/api/genbal' + path, opts).then(r => r.json()).then(j => { if (j.ok) { _gb = j; gbDraw(); } return j; });
@@ -6244,7 +7000,7 @@ function copyIp(btn) {
             if (!j.configured) { document.getElementById('gb_bal').textContent = 'Not set up'; document.getElementById('gb_sub').textContent = ''; return; }
             const gbBal = document.getElementById('gb_bal');
             gbBal.textContent = gbFmt(j.balance);
-            gbBal.style.color = j.low ? '#dc2626' : '';
+            gbBal.style.color = j.low ? '#ff9a9a' : '';
             document.getElementById('gb_sub').textContent = [gbFmt(j.balance_kwh) + ' kWh', j.days_left != null ? (j.low ? '⚠ running low: about ' : 'enough for about ') + Math.floor(j.days_left) + ' days at ' + gbFmt(Math.round(j.avg_day)) + ' a day' : ''].filter(Boolean).join(' · ');
             const n = j.pending.length;
             document.getElementById('gb_pending').innerHTML = n ? '<b>' + (n === 1 ? '1 period is' : n + ' periods are') + ' waiting for the balance:</b> ' + j.pending.slice(0, 3).map(r => rtEsc(gbPeriod(r))).join(', ') + (n > 3 ? '…' : '') : '';
@@ -6261,7 +7017,7 @@ function copyIp(btn) {
             const max = Math.max(1, ...j.days.map(d => d.spent));
             document.getElementById('gb_days').innerHTML = j.days.slice().reverse().map(d => '<div style="display:flex;align-items:center;gap:10px;font-size:12px;padding:2px 0;font-variant-numeric:tabular-nums;">'
                 + '<span style="width:86px;color:var(--text-muted);">' + gbDay(d.day) + '</span>'
-                + '<span style="position:relative;flex:1;height:12px;border-radius:4px;overflow:hidden;background:rgba(128,128,128,0.15);"><span style="position:absolute;top:0;bottom:0;left:0;width:' + (d.spent / max * 100) + '%;background:#f59e0b;"></span></span>'
+                + '<span style="position:relative;flex:1;height:12px;border-radius:4px;overflow:hidden;background:rgba(128,128,128,0.15);"><span style="position:absolute;top:0;bottom:0;left:0;width:' + (d.spent / max * 100) + '%;background:#ffb07a;"></span></span>'
                 + '<span style="width:150px;text-align:right;"><b>' + gbFmt(d.spent) + '</b> · ' + gbFmt(d.kwh) + ' kWh' + (d.pending ? ' · <span title="A period is waiting for the balance">&#9203;</span>' : '') + '</span></div>').join('');
             document.getElementById('gb_months').innerHTML = '<tr><th>Month</th><th class="n">Spent</th><th class="n">kWh</th><th class="n">Average a day</th><th class="n">Added</th><th class="n">Days</th></tr>'
                 + j.months.slice().reverse().map(x => '<tr><td>' + gbDay(x.month + '-01', {month: 'long', year: 'numeric'}) + '</td><td class="n"><b>' + gbFmt(x.spent) + '</b></td><td class="n">' + gbFmt(x.kwh) + '</td><td class="n">' + gbFmt(Math.round(x.avg_day)) + '</td><td class="n">' + gbFmt(x.added) + '</td><td class="n">' + x.days + '</td></tr>').join('');
@@ -6290,9 +7046,9 @@ function copyIp(btn) {
             const endS = document.getElementById('gb_end').value, addS = document.getElementById('gb_added').value;
             if (!r || !endS.trim()) { out.textContent = ''; return; }
             const end = gbNum(endS), add = addS.trim() ? gbNum(addS) : 0;
-            if (isNaN(end) || isNaN(add)) { out.innerHTML = '<span style="color:#dc2626;">Numbers only.</span>'; return; }
+            if (isNaN(end) || isNaN(add)) { out.innerHTML = '<span style="color:#ff9a9a;">Numbers only.</span>'; return; }
             const spent = r.start - r.added + add - end;
-            out.innerHTML = spent < -0.0005 ? '<span style="color:#dc2626;">Higher than the balance before this period. If you topped up, enter it in Added balance.</span>'
+            out.innerHTML = spent < -0.0005 ? '<span style="color:#ff9a9a;">Higher than the balance before this period. If you topped up, enter it in Added balance.</span>'
                 : 'Spent in this period: <b>' + gbFmt(Math.round(spent * 1000) / 1000) + '</b> · ' + gbFmt(Math.round(spent / _gb.price * 100) / 100) + ' kWh';
         }
         function gbEdit(key){ document.getElementById('gb_key').value = key; _gbDirty = false; gbPick(); document.getElementById('gb_end').focus(); }
@@ -6333,8 +7089,8 @@ function copyIp(btn) {
             const l = d.last, c = l ? l.checks : null;
             docDiag = l ? l.id : null;
             document.getElementById('doc_title').textContent = l ? l.title : 'Not checked yet';
-            document.getElementById('doc_advice').textContent = l ? [l.advice, 'Checked ' + new Date(l.t*1000).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit',hour12:true})].filter(Boolean).join(' · ') : '';
-            document.getElementById('doc_card').style.setProperty('--bar-color', !l || l.code === 'ok' ? '#10b981' : (c.internet ? '#f59e0b' : '#dc2626'));
+            document.getElementById('doc_advice').textContent = l ? [l.advice, 'Checked ' + new Date(l.t*1000).toLocaleString('ar-IQ-u-nu-latn',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit',hour12:true})].filter(Boolean).join(' · ') : '';
+            document.getElementById('doc_card').style.setProperty('--bar-color', !l || l.code === 'ok' ? '#8fddb4' : (c.internet ? '#ffb07a' : '#ff9a9a'));
             document.getElementById('doc_restart').style.display = l && l.can_restart ? '' : 'none';
             document.getElementById('doc_checks').innerHTML = !c ? '' : [['Router', c.router], ['Fiber', c.fiber ? c.fiber.online : null], ['Sign-in to provider', c.wan ? c.wan.status === 'Connected' : null], ['Internet', c.internet], ['DNS', c.dns && c.dns_local]]
                 .map(x => '<span>' + (x[1] == null ? '&#8212;' : x[1] ? '&#9989;' : '&#10060;') + ' ' + x[0] + '</span>').join('')
@@ -6487,14 +7243,14 @@ function copyIp(btn) {
 
 GROUPS_HTML = '''
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ar" dir="rtl">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta http-equiv="refresh" content="10">
-    <title>Groups</title>
+    <title>مجموعات الحجب</title>
     <style>
-        @import url("https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&display=swap");
+        @import url("https://fonts.googleapis.com/css2?family=Alexandria:wght@400;500;600;700&display=swap");
         :root { --ink: #1b1f2a; --mute: #6b7280; --violet: #6d5dfc; --line: rgba(27,31,42,0.08); --mint: #d9f7e6; --rose: #fde2e2; }
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Manrope", system-ui, sans-serif; }
         body {
@@ -6534,6 +7290,17 @@ GROUPS_HTML = '''
         .btn.off:hover { background: #dc2626; color: #fff; }
         .btn:hover { transform: translateY(-1px); }
         .back-btn:focus-visible, .btn:focus-visible { outline: 3px solid var(--violet); outline-offset: 3px; }
+        /* Live channels colours */
+        :root { color-scheme: dark; --ink: #f1f2f5; --mute: #a9aebb; --violet: #a8c7ff; --violet-2: #8db4ff; --line: #363a45; --mint: #1f3b30; --rose: #452a2e; }
+        * { font-family: "Alexandria", system-ui, sans-serif; }
+        body { background: #17191f; }
+        .card, .stat, .note, .login-box { background: #22252d; border-color: transparent; border-radius: 18px; box-shadow: none; backdrop-filter: none; }
+        .back-btn, .export-btn, button { background: #a8c7ff; color: #10203f; box-shadow: none; } .back-btn { background: #2d3340; color: #f1f2f5; }
+        .back-btn svg { transform: scaleX(-1); }
+        th, td { text-align: right; text-transform: none; letter-spacing: 0; } .num { text-align: right; } .ip, .v6, .name { unicode-bidi: plaintext; text-align: right; }
+        .dot { margin-right: 0; margin-left: 6px; } .status { text-transform: none; }
+        .status.on, .btn.off, .blk { color: #ffadad; } .status.off, .btn.on { color: #9fe7c0; }
+        .logo svg { fill: #10203f; } input { background: #17191f; border-color: #757b8a; text-align: right; } .error { background: #452a2e; color: #ffadad; }
     </style>
 </head>
 <body>
@@ -6543,7 +7310,7 @@ GROUPS_HTML = '''
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
                     <path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/>
                 </svg>
-                Back to Dashboard
+                رجوع للداشبورد
             </a>
         </header>
         <div class="grid">
@@ -6551,11 +7318,11 @@ GROUPS_HTML = '''
             <div class="card">
                 <div class="name">{{g.name}}</div>
                 <div class="status {{'on' if g.enabled=='1' else 'off'}}">
-                    {{'Blocked' if g.enabled=='1' else 'Active'}}
+                    {{'محظور' if g.enabled=='1' else 'مسموح'}}
                 </div>
                 <div class="actions">
-                    <a class="btn on" href="/action/group_on/{{g.id}}">ON</a>
-                    <a class="btn off" href="/action/group_off/{{g.id}}">OFF</a>
+                    <a class="btn on" href="/action/group_on/{{g.id}}">حظر</a>
+                    <a class="btn off" href="/action/group_off/{{g.id}}">فتح</a>
                 </div>
             </div>
             {% endfor %}
@@ -6567,13 +7334,13 @@ GROUPS_HTML = '''
 
 LOGIN = '''
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ar" dir="rtl">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Login - Home Server</title>
+    <title>دخول - داشبورد البيت</title>
     <style>
-        @import url("https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&display=swap");
+        @import url("https://fonts.googleapis.com/css2?family=Alexandria:wght@400;500;600;700&display=swap");
         :root { --ink: #1b1f2a; --mute: #6b7280; --violet: #6d5dfc; --violet-2: #9b7bff; --line: rgba(27,31,42,0.08); }
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Manrope", system-ui, sans-serif; }
         body {
@@ -6628,6 +7395,17 @@ LOGIN = '''
             display: inline-block; margin-top: 20px; padding: 6px 14px;
             background: #fde2e2; color: #b91c1c; border-radius: 999px; font-size: 14px; font-weight: 800;
         }
+        /* Live channels colours */
+        :root { color-scheme: dark; --ink: #f1f2f5; --mute: #a9aebb; --violet: #a8c7ff; --violet-2: #8db4ff; --line: #363a45; --mint: #1f3b30; --rose: #452a2e; }
+        * { font-family: "Alexandria", system-ui, sans-serif; }
+        body { background: #17191f; }
+        .card, .stat, .note, .login-box { background: #22252d; border-color: transparent; border-radius: 18px; box-shadow: none; backdrop-filter: none; }
+        .back-btn, .export-btn, button { background: #a8c7ff; color: #10203f; box-shadow: none; } .back-btn { background: #2d3340; color: #f1f2f5; }
+        .back-btn svg { transform: scaleX(-1); }
+        th, td { text-align: right; text-transform: none; letter-spacing: 0; } .num { text-align: right; } .ip, .v6, .name { unicode-bidi: plaintext; text-align: right; }
+        .dot { margin-right: 0; margin-left: 6px; } .status { text-transform: none; }
+        .status.on, .btn.off, .blk { color: #ffadad; } .status.off, .btn.on { color: #9fe7c0; }
+        .logo svg { fill: #10203f; } input { background: #17191f; border-color: #757b8a; text-align: right; } .error { background: #452a2e; color: #ffadad; }
     </style>
 </head>
 <body>
@@ -6637,11 +7415,11 @@ LOGIN = '''
                 <path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/>
             </svg>
         </div>
-        <h2>Welcome Back</h2>
-        <p class="subtitle">Enter your admin password</p>
+        <h2>داشبورد البيت</h2>
+        <p class="subtitle">اكتب كلمة السر</p>
         <form method="post">
-            <input type="password" name="password" placeholder="Admin Password" autofocus required>
-            <button type="submit">Unlock Dashboard</button>
+            <input type="password" name="password" placeholder="كلمة السر" aria-label="كلمة السر" autofocus required>
+            <button type="submit">دخول</button>
             {% if msg %}<p class="error">{{msg}}</p>{% endif %}
         </form>
     </div>
@@ -6914,13 +7692,13 @@ TERMINAL_RESULT_HTML = '''
 
 USAGE_HTML = '''
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ar" dir="rtl">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Device usage (24 h)</title>
+    <title>استهلاك الأجهزة (24 ساعة)</title>
     <style>
-        @import url("https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&display=swap");
+        @import url("https://fonts.googleapis.com/css2?family=Alexandria:wght@400;500;600;700&display=swap");
         :root { --ink: #1b1f2a; --mute: #6b7280; --violet: #6d5dfc; --line: rgba(27,31,42,0.08); --mint: #d9f7e6; --rose: #fde2e2; }
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Manrope", system-ui, sans-serif; }
         body {
@@ -6965,6 +7743,17 @@ USAGE_HTML = '''
         .dot.on { background: #16a34a; } .dot.off { background: #cbd5e1; }
         .empty { padding: 30px; text-align: center; color: var(--mute); font-weight: 700; }
         @media (max-width: 560px) { body { padding: 14px; } .v6 { display: none; } }
+        /* Live channels colours */
+        :root { color-scheme: dark; --ink: #f1f2f5; --mute: #a9aebb; --violet: #a8c7ff; --violet-2: #8db4ff; --line: #363a45; --mint: #1f3b30; --rose: #452a2e; }
+        * { font-family: "Alexandria", system-ui, sans-serif; }
+        body { background: #17191f; }
+        .card, .stat, .note, .login-box { background: #22252d; border-color: transparent; border-radius: 18px; box-shadow: none; backdrop-filter: none; }
+        .back-btn, .export-btn, button { background: #a8c7ff; color: #10203f; box-shadow: none; } .back-btn { background: #2d3340; color: #f1f2f5; }
+        .back-btn svg { transform: scaleX(-1); }
+        th, td { text-align: right; text-transform: none; letter-spacing: 0; } .num { text-align: right; } .ip, .v6, .name { unicode-bidi: plaintext; text-align: right; }
+        .dot { margin-right: 0; margin-left: 6px; } .status { text-transform: none; }
+        .status.on, .btn.off, .blk { color: #ffadad; } .status.off, .btn.on { color: #9fe7c0; }
+        .logo svg { fill: #10203f; } input { background: #17191f; border-color: #757b8a; text-align: right; } .error { background: #452a2e; color: #ffadad; }
     </style>
 </head>
 <body>
@@ -6972,46 +7761,46 @@ USAGE_HTML = '''
         <header>
             <a class="back-btn" href="/dashboard">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>
-                Back
+                رجوع
             </a>
             <a class="export-btn" href="/api/v1/usage/report.csv">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
-                Export CSV
+                تصدير CSV
             </a>
         </header>
-        <h1>Device usage &middot; last 24 hours</h1>
-        <div class="sub">Updated {{ report.updated }}{% if report.router %} &middot; {{ report.router }}{% endif %}</div>
-        <div class="note">The router has no per-device byte counters, so this ranks devices by <b>DNS queries</b> (how many lookups each device made) &mdash; a reliable activity signal, not megabytes up/down.</div>
+        <h1>استهلاك الأجهزة، آخر 24 ساعة</h1>
+        <div class="sub">آخر تحديث {{ report.updated }}{% if report.router %} &middot; {{ report.router }}{% endif %}</div>
+        <div class="note">الراوتر ما يحسب الميكابايت لكل جهاز، فالترتيب حسب <b>طلبات DNS</b>: مؤشر على نشاط الجهاز، مو حجم التنزيل والرفع.</div>
         <div class="stats">
-            <div class="stat"><b>{{ '{:,}'.format(report.total_queries) }}</b><span>DNS queries (24 h)</span></div>
-            <div class="stat"><b>{{ '{:,}'.format(report.total_blocked) }}</b><span>Blocked</span></div>
-            <div class="stat"><b>{{ report.devices|length }}</b><span>Devices</span></div>
+            <div class="stat"><b>{{ '{:,}'.format(report.total_queries) }}</b><span>طلبات DNS (24 ساعة)</span></div>
+            <div class="stat"><b>{{ '{:,}'.format(report.total_blocked) }}</b><span>محجوبة</span></div>
+            <div class="stat"><b>{{ report.devices|length }}</b><span>الأجهزة</span></div>
         </div>
         <div class="card">
         {% if report.devices %}
             <table>
                 <thead><tr>
-                    <th class="rank">#</th><th>Device</th>
-                    <th class="num">Queries</th><th class="num">Blocked</th><th>Status</th>
+                    <th class="rank">#</th><th>الجهاز</th>
+                    <th class="num">الطلبات</th><th class="num">المحجوب</th><th>الحالة</th>
                 </tr></thead>
                 <tbody>
                 {% for r in report.devices %}
                     <tr>
                         <td class="rank">{{ loop.index }}</td>
                         <td>
-                            <div class="dev">{{ r.name }}{% if r.is_server %} <span class="ip">(server)</span>{% endif %}</div>
+                            <div class="dev">{{ r.name }}{% if r.is_server %} <span class="ip">(السيرفر)</span>{% endif %}</div>
                             <div class="ip">{{ r.ipv4 or '—' }}</div>
                             {% if r.ipv6 %}<span class="v6">{{ r.ipv6|join(' ') }}</span>{% endif %}
                         </td>
                         <td class="num">{{ '{:,}'.format(r.queries) }}</td>
                         <td class="num blk">{{ '{:,}'.format(r.blocked) if r.blocked else '0' }}</td>
-                        <td><span class="dot {{ 'on' if r.online else 'off' }}"></span>{{ 'Online' if r.online else 'Offline' }}</td>
+                        <td><span class="dot {{ 'on' if r.online else 'off' }}"></span>{{ 'متصل' if r.online else 'مو متصل' }}</td>
                     </tr>
                 {% endfor %}
                 </tbody>
             </table>
         {% else %}
-            <div class="empty">No device activity to show{% if report.error %} &middot; {{ report.error }}{% endif %}.</div>
+            <div class="empty">ماكو نشاط أجهزة{% if report.error %} &middot; {{ report.error }}{% endif %}.</div>
         {% endif %}
         </div>
     </div>
@@ -7801,7 +8590,10 @@ def api_events():
 def events_web_api():
     if not logged():
         return jsonify({"ok": False, "error": "login required"}), 401
-    return jsonify(list_events(0, 60))
+    data = list_events(0, 60)
+    # The same Arabic wording the Telegram messages use.
+    data["events"] = [{**e, "title_ar": tg_event_title(str(e.get("title") or "")), "detail_ar": tg_event_detail(e)} for e in data["events"]]
+    return jsonify(data)
 
 @app.route("/api/v1/notify-rules")
 def api_notify_rules():
@@ -8848,7 +9640,10 @@ def sound_payload():
 
 @app.route("/api/v1/sound")
 def api_sound():
-    return jsonify(sound_payload())
+    p = sound_payload()
+    if request.args.get("live"):   # the app's home screen: no need for the whole day each time
+        p.pop("minutes", None)
+    return jsonify(p)
 
 @app.route("/api/sound")
 def sound_web_api():
