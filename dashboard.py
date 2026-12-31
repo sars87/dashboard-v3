@@ -1,6 +1,6 @@
 
 from flask import Flask, request, redirect, session, render_template_string, jsonify, send_file, abort
-import os, subprocess, socket, re, json, secrets, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar, http.client, csv, io
+import os, subprocess, socket, re, statistics, json, secrets, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar, http.client, csv, io
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, quote
 from datetime import datetime, timedelta
@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v15.7"
+VERSION = "v15.8"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -907,7 +907,7 @@ NOTIFY_CATEGORIES = [   # key, event kinds, label, on by default
     ("system", {"disk", "temperature", "server", "router"}, "Disk, temperature and reboots", True),
     ("sound", {"sound"}, "Loud sound at home (server microphone)", True),
     ("power", {"power"}, "Power source changes (national grid or generator)", True),
-    ("genbal", {"genbal"}, "Generator balance: ask for the reading, and warn when it is running low", True),
+    ("genbal", {"genbal"}, "Generator balance: ask for the reading, warn when it is running low or a period used more than usual", True),
     ("summary", {"summary"}, "Daily summary at 10 PM", True),
     ("heal", {"heal"}, "Self-repair: services, disk and battery", True),
     ("app", {"app_update"}, "New version of the phone app", True),
@@ -1384,7 +1384,10 @@ def _widget_genbal():
         pend = g.get("pending") or []
         target = pend[-1] if pend else g.get("current")  # oldest period waiting, else the one now
         out = {"configured": True, "balance": g.get("balance"), "balance_kwh": g.get("balance_kwh"),
-               "days_left": g.get("days_left"), "low": g.get("low", False), "pending": len(pend)}
+               "days_left": g.get("days_left"), "low": g.get("low", False), "pending": len(pend),
+               # Lets the phone know which period it is while it is offline.
+               "slots": [f"{s['from']}-{s['to']}" for s in g.get("slots") or []],
+               "last_slot": next((r["key"] for r in g.get("rows") or [] if r["status"] != "upcoming"), None)}
         if target:
             out["entry_key"] = target.get("key")
             out["entry_from"] = target.get("from")
@@ -4876,7 +4879,7 @@ function copyIp(btn) {
             [/^(\\d+)% · charging$/, '$1% · دا تشحن'], [/^(\\d+)% · on battery$/, '$1% · على البطارية'], [/^\\(peak ↓ (.+)\\)$/, '(الذروة ↓ $1)'], [/^alert (.+)$/, 'حد التنبيه $1'], [/^max (.+)$/, 'الأعلى $1'],
             [/^\\((\\d+) samples, every (\\d+) min\\)$/, '($1 قراءة، كل $2 دقايق)'], [/^Outgoing IPv6: (.+)$/, 'عنوان الخروج: $1'], [/^Since (.+)$/, 'من $1'], [/^• Last Boot: (.+)$/, '• آخر تشغيل: $1'],
             [/^(.+) kWh · enough for about (.+) days at (.+) a day$/, 'يكفي حوالي $2 يوم · الصرف باليوم $3 · $1 kWh'], [/^(.+) kWh · ⚠ running low: about (.+) days at (.+) a day$/, '⚠ قليل: حوالي $2 يوم · الصرف باليوم $3 · $1 kWh'],
-            [/^(.+) kWh · (.+) a day$/, '$1 kWh · $2 باليوم'], [/^(\\d+) periods? (?:is|are) waiting for the balance:$/, 'فترات تنتظر الرصيد ($1):'], [/^Balance before this period: ([\\d,.]+)(.*)$/, 'الرصيد قبل الفترة: $1'],
+            [/^(.+) kWh an hour$/, '$1 kWh بالساعة'], [/^(.+) kWh an hour · more than usual \\((.+)\\)$/, '$1 kWh بالساعة · أكثر من المعتاد ($2)'], [/^(.+) kWh · (.+) a day$/, '$1 kWh · $2 باليوم'], [/^(\\d+) periods? (?:is|are) waiting for the balance:$/, 'فترات تنتظر الرصيد ($1):'], [/^Balance before this period: ([\\d,.]+)(.*)$/, 'الرصيد قبل الفترة: $1'],
             [/^(Blocked|Not blocked)(, matching search)? \\(24h\\): (.+)$/, (m, a, b, c) => (a === 'Blocked' ? 'المحجوب' : 'المسموح') + (b ? ' من نتائج البحث' : '') + ' (24 ساعة): ' + c],
             [/^Last 30 days: (\\d+) outages, (.+) in total$/, 'آخر 30 يوم: $1 انقطاع، المجموع $2'], [/^Balance added\\. New balance: (.+)$/, 'انضاف الرصيد. الرصيد الجديد: $1'], [/^Command: (.+)$/, 'الأمر: $1'], [/^Executes command: (.+)$/, 'ينفّذ: $1'],
             [/^: Every .*\\(([^()]+)\\)$/, ': $1'], [/^(Jelly|FTP): (active|inactive|failed|unknown)$/, (m, a, b) => a + ': ' + (AR[b] || b)],
@@ -7024,7 +7027,7 @@ function copyIp(btn) {
             document.getElementById('gb_months').innerHTML = '<tr><th>Month</th><th class="n">Spent</th><th class="n">kWh</th><th class="n">Average a day</th><th class="n">Added</th><th class="n">Days</th></tr>'
                 + j.months.slice().reverse().map(x => '<tr><td>' + gbDay(x.month + '-01', {month: 'long', year: 'numeric'}) + '</td><td class="n"><b>' + gbFmt(x.spent) + '</b></td><td class="n">' + gbFmt(x.kwh) + '</td><td class="n">' + gbFmt(Math.round(x.avg_day)) + '</td><td class="n">' + gbFmt(x.added) + '</td><td class="n">' + x.days + '</td></tr>').join('');
             document.getElementById('gb_rows').innerHTML = '<tr><th>Period</th><th class="n">Start</th><th class="n">End</th><th class="n">Spent</th><th class="n">kWh</th><th class="n">Added</th><th>Status</th><th>Note</th><th></th></tr>'
-                + j.rows.map(r => '<tr><td>' + rtEsc(gbPeriod(r)) + '</td><td class="n">' + gbFmt(r.start) + '</td><td class="n">' + gbFmt(r.end) + '</td><td class="n"><b>' + gbFmt(r.spent) + '</b></td><td class="n">' + (r.spent == null ? '—' : gbFmt(Math.round(r.spent / j.price * 100) / 100)) + '</td><td class="n">' + (r.added ? gbFmt(r.added) : '') + '</td><td>' + GB_STATUS[r.status] + (r.how === 'auto' ? ' (by itself)' : '') + (r.covers ? ' · includes ' + r.covers + ' earlier' : '') + '</td><td>' + rtEsc(r.note) + '</td><td>' + (r.status === 'upcoming' ? '' : '<button type="button" class="gb-btn" style="padding:4px 10px;" data-k="' + rtEsc(r.key) + '" onclick="gbEdit(this.dataset.k)">Edit</button>') + '</td></tr>').join('');
+                + j.rows.map(r => '<tr><td>' + rtEsc(gbPeriod(r)) + '</td><td class="n">' + gbFmt(r.start) + '</td><td class="n">' + gbFmt(r.end) + '</td><td class="n"><b>' + gbFmt(r.spent) + '</b></td><td class="n">' + (r.spent == null ? '—' : gbFmt(Math.round(r.spent / j.price * 100) / 100)) + '</td><td class="n">' + (r.added ? gbFmt(r.added) : '') + '</td><td>' + GB_STATUS[r.status] + (r.how === 'auto' ? ' (by itself)' : '') + (r.covers ? ' · includes ' + r.covers + ' earlier' : '') + (r.use ? '<br><small' + (r.use.high ? ' style="color:var(--danger,#ff9a9a);font-weight:700"' : '') + '>' + r.use.per_hour + ' kWh an hour' + (r.use.high ? ' · more than usual (' + r.use.usual + ')' : '') + '</small>' : '') + '</td><td>' + rtEsc(r.note) + '</td><td>' + (r.status === 'upcoming' ? '' : '<button type="button" class="gb-btn" style="padding:4px 10px;" data-k="' + rtEsc(r.key) + '" onclick="gbEdit(this.dataset.k)">Edit</button>') + '</td></tr>').join('');
             const ae = document.activeElement;
             if (!ae || !ae.id || !['gb_open', 'gb_day', 'gb_price', 'gb_slots', 'gb_low'].includes(ae.id)) {
                 document.getElementById('gb_open').value = j.opening;
@@ -8903,6 +8906,7 @@ _TG_RULES = [(re.compile(a), b) for a, b in [
     (r'^Power source: National grid$', '⚡ الكهرباء هسه: وطنية'),
     (r'^Power source: Generator$', '⚡ الكهرباء هسه: مولدة'),
     (r'^Enter the generator balance$', '⛽ اكتب رصيد المولدة'),
+    (r'^Generator used more than usual$', '⚠️ المولدة صرفت أكثر من المعتاد'),
     (r'^Fire alarm sound · (.+) dB$', '🔥 صوت إنذار حريق بالبيت ({1} dB)'),
     (r'^Loud voice: (.+) · (.+) dB for (\d+) s$', 'صوت عالي: {t1} ({2} dB لمدة {3} ثانية)'),
     (r'^Loud sound: (.+) · (.+) dB for (\d+) s$', 'صوت عالي بالبيت: {t1} ({2} dB لمدة {3} ثانية)'),
@@ -9027,6 +9031,10 @@ def tg_event_detail(e):
     if kind == "genbal" and m4:
         span = f"{clock12_text(m4.group(1), True)}–{clock12_text(m4.group(2), True)}"
         return f"الفترة {_tg_bidi(span)} · الرصيد قبلها: {_tg_bidi(m4.group(3))}\nافتح التطبيق واكتب الرصيد."
+    m5 = re.match(r'^(\d{1,2}:\d{2})[–-](\d{1,2}:\d{2}) · (\S+) kWh an hour, usually (\S+)$', d)
+    if kind == "genbal" and m5:
+        span = f"{clock12_text(m5.group(1), True)}–{clock12_text(m5.group(2), True)}"
+        return f"الفترة {_tg_bidi(span)}: {_tg_bidi(m5.group(3))} كيلوواط بالساعة، والمعتاد {_tg_bidi(m5.group(4))}\nيمكن جهاز ثقيل بقى شغّال، مثل السبلت."
     return _tg_ar(clock12_text(d, True))
 
 def telegram_event_text(e):
@@ -10063,9 +10071,70 @@ def genbal_loop():
     while True:
         time.sleep(60)
         try:
+            genbal_seen(time.time())
             genbal_tick()
         except Exception as exc:  # never let the loop die
             print(f"generator balance: {exc}", flush=True)
+
+# --- Use per generator hour. The evening normally uses more than midday, so a
+#     period is compared with the median of the earlier ones at the same hour. ---
+GENBAL_USE_MIN_RUN = 20 * 60  # a shorter run says little about an hour
+GENBAL_USE_SAMPLES = 5        # compare only once there are this many
+GENBAL_USE_LAST = 20
+GENBAL_HIGH = 1.5             # this many times the usual use ...
+GENBAL_HIGH_KWH = 0.8         # ... and at least this much more in the period
+
+GENBAL_SEEN_FILE = "/home/saif/.dashboard_genbal_seen.json"
+
+def genbal_seen(now):
+    """Once a minute. Remembers when the server itself was off: the power
+    source was not followed then, so the generator hours are not known."""
+    s = _load_json(GENBAL_SEEN_FILE, {})
+    s = s if isinstance(s, dict) else {}
+    last, gaps = s.get("last"), s.get("gaps") or []
+    if last and now - last > 600:
+        gaps = (gaps + [[int(last), int(now)]])[-100:]
+    _save_json(GENBAL_SEEN_FILE, {"last": int(now), "gaps": gaps})
+
+def genbal_use(st, led, now=None):
+    """{period key: hours the generator ran, kWh per hour, the usual, high}"""
+    now = now or time.time()
+    segs, price = power_stretches(), float(st["price"]) or GENBAL_PRICE
+    if not segs:
+        return {}
+    ends = [x[0] for x in segs[1:]] + [now]
+    out, seen = {}, {}
+    seen_file = _load_json(GENBAL_SEEN_FILE, {})
+    gaps = (seen_file.get("gaps") if isinstance(seen_file, dict) else None) or []
+    since = 0                         # end of the reading before this one
+    for i, r in enumerate(led):
+        if r["status"] == "done":
+            before, since = since, r["t1"]
+            if any(a < r["t1"] and b > before for a, b in gaps):
+                continue              # the server was off in between
+        if r["status"] != "done" or not r["spent"]:
+            continue
+        j = i - r["covers"]           # one reading can cover earlier periods too
+        # A cut can start early or end late: each period owns the time up to
+        # halfway to its neighbours, but not what ran after the reading.
+        t0 = (led[j - 1]["t1"] + led[j]["t0"]) / 2 if j else led[j]["t0"]
+        t1 = (r["t1"] + led[i + 1]["t0"]) / 2 if i + 1 < len(led) else r["t1"] + 3 * 3600
+        read = (st["rows"].get(r["key"]) or {}).get("t") or t1
+        t1 = min(t1, read if read > r["t0"] else t1, now)
+        if t0 < segs[0][0]:
+            continue                  # the power log does not go back that far
+        ran = sum(max(0, min(t1, e) - max(t0, a)) for (a, src), e in zip(segs, ends) if src == "generator")
+        if ran < GENBAL_USE_MIN_RUN:
+            continue
+        hours, kwh = ran / 3600, r["spent"] / price
+        rate, past = kwh / hours, seen.setdefault(r["slot"], [])
+        usual = statistics.median(past[-GENBAL_USE_LAST:]) if len(past) >= GENBAL_USE_SAMPLES else None
+        high = usual is not None and rate >= usual * GENBAL_HIGH and kwh - usual * hours >= GENBAL_HIGH_KWH
+        out[r["key"]] = {"hours": round(hours, 2), "per_hour": round(rate, 2),
+                         "usual": None if usual is None else round(usual, 2), "high": high}
+        if r["covers"] == 0:
+            past.append(rate)
+    return out
 
 def _gb_public(r):
     return {k: v for k, v in r.items() if k not in ("t0", "t1")}
@@ -10084,6 +10153,13 @@ def genbal_payload(now=None):
     balance = started[-1]["end"] if started and started[-1]["end"] is not None else (started[-1]["start"] if started else float(st["opening"]))
     # A top-up already put on a later period is on the meter now too.
     balance = round(balance + sum(r["added"] for r in led if r["status"] == "upcoming"), 3)
+    try:
+        use = genbal_use(st, led, now)
+    except Exception as exc:          # an extra: the balance must work without it
+        print(f"generator use: {exc}", flush=True)
+        use = {}
+    for r in led:
+        r["use"] = use.get(r["key"])
     price = float(st["price"]) or GENBAL_PRICE
     days, months = {}, {}
     for r in led:
@@ -10126,6 +10202,13 @@ def genbal_enter(data):
     """Save the reading of one period (or mark it as no generator)."""
     key = str(data.get("key") or "")
     before = genbal_payload().get("balance")
+    # The phone keeps a reading it could not send, and says how many seconds
+    # ago it was typed (not a time: the two clocks can differ).
+    try:
+        age = min(max(0, int(float(data.get("age") or 0))), 30 * 86400)
+    except (TypeError, ValueError, OverflowError):
+        age = 0
+    typed = int(time.time()) - age
     with _GENBAL_LOCK:
         st = genbal_state()
         if not genbal_configured(st):
@@ -10136,8 +10219,9 @@ def genbal_enter(data):
         if row["status"] == "upcoming":
             raise ValueError("This period has not started yet.")
         old = st["rows"].get(key) or {}
+        newer = age and old.get("how") == "manual" and ("end" in old or old.get("off")) and (old.get("t") or 0) > typed
         added = _gb_num(data.get("added"), "Added balance", empty=0.0) if "added" in data else float(old.get("added") or 0)
-        rec = {"added": added, "note": str(data.get("note") or "").strip()[:120], "how": "manual", "t": int(time.time())}
+        rec = {"added": added, "note": str(data.get("note") or "").strip()[:120], "how": "manual", "t": typed}
         off = data.get("off") in (True, 1, "1", "true")
         if off:
             rec["off"] = True
@@ -10146,16 +10230,32 @@ def genbal_enter(data):
             if end > row["start"] - row["added"] + added + 0.0005:
                 raise ValueError("The balance is higher than at the start of this period. If you topped up, enter the amount in Added balance.")
             rec["end"] = end
-        st["rows"][key] = rec
-        _save_json(GENBAL_FILE, st)
-        _GB_SHEET_WAKE.set()
+        if old.get("high"):
+            rec["high"] = True        # already warned about this period
+        if not newer:
+            st["rows"][key] = rec
+            _save_json(GENBAL_FILE, st)
+            _GB_SHEET_WAKE.set()
     result = genbal_payload()
+    if newer:                         # this period was entered again since: keep that
+        return result | {"kept_newer": True}
     after = result.get("balance")
     # A record in the event log: what the balance was, and what it is now.
     # The phone app translates this exact wording (lib/events.dart).
     detail = (f"No generator \u00b7 balance {_gb_fmt(before)} \u2192 {_gb_fmt(after)}" if off
               else f"Balance {_gb_fmt(before)} \u2192 {_gb_fmt(after)}")
     log_event("genbal", "Generator balance entered", detail, level="info", auto=False)
+    saved = next((r for r in result["rows"] if r["key"] == key), None)
+    use = (saved or {}).get("use")
+    if use and use["high"] and not rec.get("high") and time.time() - row["t1"] < 2 * 86400:
+        with _GENBAL_LOCK:
+            st = genbal_state()
+            if key in st["rows"]:
+                st["rows"][key]["high"] = True
+                _save_json(GENBAL_FILE, st)
+        # The phone app translates this exact wording (lib/events.dart).
+        log_event("genbal", "Generator used more than usual",
+                  f"{row['from']}–{row['to']} · {use['per_hour']} kWh an hour, usually {use['usual']}", level="warn")
     return result
 
 def genbal_topup(data):
@@ -10164,10 +10264,14 @@ def genbal_topup(data):
     amount = _gb_num(data.get("amount"), "Added balance")
     if amount <= 0:
         raise ValueError("Added balance must be more than 0.")
+    # The phone sends a top-up again when the answer was lost: count it once.
+    tid = str(data.get("id") or "")[:40]
     with _GENBAL_LOCK:
         st = genbal_state()
         if not genbal_configured(st):
             raise ValueError("Set the opening balance first.")
+        if tid and tid in (st.get("topup_ids") or []):
+            return genbal_payload()
         led = genbal_ledger(st)
         done = max([i for i, r in enumerate(led) if r["status"] == "done"], default=-1)
         target = next((r["key"] for r in led[done + 1:] if r["status"] in ("pending", "now", "upcoming")), None)
@@ -10179,6 +10283,12 @@ def genbal_topup(data):
                 if nxt:
                     target = nxt
                     break
+        # One typed while the server was away belongs to the period of that time.
+        want = next((r for r in led if r["key"] == str(data.get("key") or "")), None)
+        if want and want["status"] != "done":
+            target = want["key"]
+        if tid:
+            st["topup_ids"] = ((st.get("topup_ids") or []) + [tid])[-200:]
         rec = st["rows"].setdefault(target, {})
         rec["added"] = round(float(rec.get("added") or 0) + amount, 3)
         note = str(data.get("note") or "").strip()[:120]
