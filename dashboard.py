@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v16.0"
+VERSION = "v16.1"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -877,6 +877,8 @@ def log_event(kind, title, detail="", level="info", **extra):
         rows = [r for r in rows if r.get("t", 0) >= cutoff][-EVENTS_KEEP:]
         _save_json(EVENTS_FILE, rows)
     push_event_async(event)
+    if kind in WIDGET_KINDS:
+        widget_ping()
     telegram_event_async(event)
     return event
 
@@ -1372,7 +1374,16 @@ def widget_payload():
             "today_down": usage["today"]["down"], "today_up": usage["today"]["up"],
             "devices_online": online, "last_event_id": rows[-1].get("id", 0) if rows else 0,
             "power": {k: v for k, v in power_payload().items() if k in ("source", "label", "changed_at", "ac", "on_battery_since", "battery", "suspect")},
+            "generator_today": _widget_generator_today(),
             "genbal": _widget_genbal()}
+
+def _widget_generator_today():
+    """Seconds on the generator since midnight, or None."""
+    try:
+        return power_report(1)["today"]["generator"]
+    except Exception as exc:
+        print("widget generator hours failed:", exc, flush=True)
+        return None
 
 def _widget_genbal():
     """Just what the widget needs about the generator balance, or not
@@ -1385,6 +1396,7 @@ def _widget_genbal():
         target = pend[-1] if pend else g.get("current")  # oldest period waiting, else the one now
         out = {"configured": True, "balance": g.get("balance"), "balance_kwh": g.get("balance_kwh"),
                "days_left": g.get("days_left"), "low": g.get("low", False), "pending": len(pend),
+               "spent_today": g["today"]["spent"], "spent_month": round(g["month"]["spent"], 3),
                # Lets the phone know which period it is while it is offline.
                "slots": [f"{s['from']}-{s['to']}" for s in g.get("slots") or []],
                "last_slot": next((r["key"] for r in g.get("rows") or [] if r["status"] != "upcoming"), None)}
@@ -8717,7 +8729,7 @@ def push_unregister(token):
         rows.pop(str(token or ""), None)
         _save_json(PUSH_TOKENS_FILE, rows)
 
-def push_send(data, tokens=None):
+def push_send(data, tokens=None, android=None):
     """Send a data message to every registered phone. Returns (sent, errors)."""
     key = _fcm_key()
     if not key:
@@ -8733,7 +8745,7 @@ def push_send(data, tokens=None):
     payload = {k: str(v) for k, v in data.items() if v is not None}
     sent, errors, dead = 0, [], []
     for tok in tokens:
-        msg = {"message": {"token": tok, "data": payload, "android": {"priority": "high", "ttl": "86400s"}}}
+        msg = {"message": {"token": tok, "data": payload, "android": android or {"priority": "high", "ttl": "86400s"}}}
         req = urllib.request.Request(url, data=json.dumps(msg).encode(), method="POST",
                                      headers={"Authorization": f"Bearer {access}", "Content-Type": "application/json"})
         try:
@@ -8752,6 +8764,34 @@ def push_send(data, tokens=None):
     for tok in dead:
         push_unregister(tok)
     return sent, errors
+
+# The phone's home-screen widgets read the server about every ten minutes. A
+# change they show is announced with an empty message, so they read it right
+# away. It carries no values and shows no notification.
+WIDGET_KINDS = {"power", "genbal", "internet", "fiber", "service", "youtube", "pihole", "server", "temperature", "disk"}
+WIDGET_PING_GAP = 60
+_WIDGET_PING = {"last": 0.0, "timer": None}
+_WIDGET_PING_LOCK = threading.Lock()
+
+def widget_ping():
+    """At most one message a minute; the last change in between still gets one."""
+    if not push_configured() or not push_tokens():
+        return
+    with _WIDGET_PING_LOCK:
+        if _WIDGET_PING["timer"]:
+            return
+        wait = max(2.0, _WIDGET_PING["last"] + WIDGET_PING_GAP - time.time())
+        _WIDGET_PING["timer"] = t = threading.Timer(wait, _widget_ping_send)
+        t.daemon = True
+        t.start()
+
+def _widget_ping_send():
+    with _WIDGET_PING_LOCK:
+        _WIDGET_PING.update(last=time.time(), timer=None)
+    try:
+        push_send({"type": "widget"}, android={"priority": "normal", "ttl": "900s", "collapse_key": "widget"})
+    except Exception as exc:
+        print(f"widget ping: {exc}", flush=True)
 
 def push_event_async(event):
     if not push_configured() or not push_tokens() or not event_should_notify(event):
@@ -10347,6 +10387,7 @@ def genbal_topup(data):
         rec["t"] = int(time.time())
         _save_json(GENBAL_FILE, st)
         _GB_SHEET_WAKE.set()
+    widget_ping()
     return genbal_payload()
 
 def genbal_settings(data):
