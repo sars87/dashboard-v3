@@ -1,6 +1,6 @@
 
 from flask import Flask, request, redirect, session, render_template_string, jsonify, send_file, abort
-import os, subprocess, socket, re, statistics, json, secrets, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar, http.client, csv, io
+import os, sys, subprocess, socket, re, statistics, json, secrets, urllib.request, urllib.error, time, shutil, threading, tempfile, ipaddress, base64, http.cookiejar, http.client, csv, io
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, quote
 from datetime import datetime, timedelta
@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v15.9"
+VERSION = "v16.0"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -5016,7 +5016,8 @@ function copyIp(btn) {
             <div class="hm-card hm-build" id="hm_build" hidden>
                 <div><span id="hm_b_t"></span><span id="hm_b_p" dir="ltr"></span></div>
                 <div class="hm-bar" id="hm_b_bar" role="progressbar" aria-labelledby="hm_b_t" aria-valuemin="0" aria-valuemax="100"><i></i></div>
-                <div class="hm-k" id="hm_b_d"></div>
+                <div class="hm-k" id="hm_b_d" role="status"></div>
+                <button type="button" class="ch-btn" id="hm_b_go" style="margin-top:12px;" hidden>انشر</button>
             </div>
             <div class="hm">
                 <div>
@@ -6708,6 +6709,17 @@ function copyIp(btn) {
             bar.setAttribute('aria-valuetext', b.pct + '%، ' + text);
             bar.firstElementChild.style.width = b.pct + '%';
             box.classList.toggle('bad', b.state === 'failed');
+            if(b.error) document.getElementById('hm_b_d').textContent = 'النشر فشل. ما تغيّر شي بالتلفونات.';
+            const go = document.getElementById('hm_b_go');
+            go.hidden = !b.can_publish; go.disabled = false;
+            go.onclick = async () => {
+                go.disabled = true;
+                try {
+                    const r = await fetch('/api/v1/app/publish', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body: JSON.stringify({version: b.version, id: b.id})});
+                    const d = await r.json();
+                    if(d.ok) showBuild(d.app_build); else refreshData();
+                } catch(e) { document.getElementById('hm_b_d').textContent = 'ما كدر يوصل للسيرفر'; go.disabled = false; }
+            };
         }
         async function refreshData(){
             try {
@@ -8973,6 +8985,9 @@ _TG_RULES = [(re.compile(a), b) for a, b in [
     (r'^Server hot: (.+)$', 'السيرفر حار: {1}'),
     (r'^Server temperature normal: (.+)$', 'حرارة السيرفر طبيعية: {1}'),
     (r'^Server started$', 'السيرفر اشتغل (إعادة تشغيل)'),
+    (r'^App (\S+) is ready$', 'نسخة {1} من التطبيق جاهزة'),
+    (r'^App (\S+) is built$', 'خلص بناء نسخة {1}، تنتظر موافقتك'),
+    (r'^App (\S+) build failed$', 'فشل بناء نسخة {1}'),
     (r'^Dashboard (\S+) started$', 'الداشبورد {1} اشتغل'),
     (r'^Wake-on-LAN sent to (.+)$', 'انرسل أمر التشغيل (Wake-on-LAN) إلى {1}'),
     (r'^(.+) is running$', '{1} شغّال'),
@@ -11488,6 +11503,41 @@ def app_release():
     path = os.path.join(APP_RELEASE_DIR, name)
     return dict(rel, path=path) if os.path.isfile(path) else None
 
+# The app's own publish tool: checks the APK's version and signature, then
+# copies it to Google Drive and to APP_RELEASE_DIR.
+APP_PUBLISH_TOOL = os.environ.get("APP_PUBLISH_TOOL", "/home/saif/dashboard-app/tool/publish.py")
+_APP_PUBLISH_LOCK = threading.Lock()
+
+def app_publish(version, build_id):
+    """Publish the finished build, for the Publish button. Only the very file
+    the build tool finished; nothing in the request reaches the command."""
+    with _APP_PUBLISH_LOCK:
+        b, shown = _load_json(os.path.join(APP_RELEASE_DIR, "build.json"), {}), app_build()
+        if not shown or not shown["can_publish"] or shown["version"] != str(version) or str(shown["id"]) != str(build_id):
+            raise ValueError("This build is not waiting to be published.")
+        _save_json(os.path.join(APP_RELEASE_DIR, "build.json"), dict(b, state="publishing", at=time.time(), error=None))
+    threading.Thread(target=_app_publish_run, args=(str(b["sha256"]),), name="app-publish", daemon=True).start()
+
+def _app_publish_run(sha):
+    try:
+        r = subprocess.run([sys.executable, APP_PUBLISH_TOOL, "--built", sha], capture_output=True, text=True, timeout=1200)
+        ok, said = r.returncode == 0, (r.stdout + r.stderr).strip()[-600:]
+    except (OSError, subprocess.SubprocessError) as exc:
+        ok, said = False, type(exc).__name__
+    print(f"app publish: {'done' if ok else 'FAILED'}: {said}", flush=True)
+    if not ok:
+        path = os.path.join(APP_RELEASE_DIR, "build.json")
+        _save_json(path, dict(_load_json(path, {}), state="built", at=time.time(), error="Publishing failed. Nothing changed on the phones."))
+
+@app.route("/api/v1/app/publish", methods=["POST"])
+def api_app_publish():
+    data = _api_json()
+    try:
+        app_publish(data.get("version"), data.get("id"))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    return jsonify({"ok": True, "app_build": app_build()})
+
 def app_build(now=None):
     """How far the next app version is, or None when there is nothing to show.
     tool/build.py and tool/publish.py write build.json. The build tools report
@@ -11507,7 +11557,9 @@ def app_build(now=None):
     if state not in keep or (keep[state] and now - at > keep[state]):
         return None
     ran = max(0.0, (at if state == "failed" else now) - started)
-    out = {"version": str(b.get("version") or "")[:20], "state": state, "left": None, "slow": False}
+    out = {"version": str(b.get("version") or "")[:20], "state": state, "left": None, "slow": False, "id": int(started),
+           "error": str(b.get("error") or "")[:200], "notes": str(b.get("notes") or "")[:300],
+           "can_publish": state == "built" and bool(b.get("sha256")) and os.path.isfile(APP_PUBLISH_TOOL)}
     if state in ("building", "failed"):
         out["pct"] = int(min(95, ran / usual * 95))
     else:
@@ -11542,8 +11594,25 @@ def app_release_tick():
     log_event("app_update", f"App {rel.get('version')} is ready", str(rel.get("notes") or "")[:300], url=rel.get("drive_url"))
     return True
 
+def app_build_tick():
+    """Tell the phones once that a build finished and waits, or failed."""
+    b, seen = app_build(), os.path.join(APP_RELEASE_DIR, "build_notified.json")
+    if not b or b["state"] not in ("built", "failed") or b["error"] or _load_json(seen, {}).get("id") == b["id"]:
+        return False
+    _save_json(seen, {"id": b["id"]})
+    # The phone app translates this exact wording (lib/events.dart).
+    if b["state"] == "built":
+        log_event("app_update", f"App {b['version']} is built", b["notes"])
+    else:
+        log_event("app_update", f"App {b['version']} build failed", "", level="warn")
+    return True
+
 def app_release_loop():
     while True:
+        try:
+            app_build_tick()
+        except Exception as exc:
+            print(f"app build: {exc}", flush=True)
         try:
             app_release_tick()
         except Exception as exc:  # never let the loop die
