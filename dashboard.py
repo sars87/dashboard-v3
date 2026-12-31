@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v15.6"
+VERSION = "v15.7"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -910,6 +910,7 @@ NOTIFY_CATEGORIES = [   # key, event kinds, label, on by default
     ("genbal", {"genbal"}, "Generator balance: ask for the reading, and warn when it is running low", True),
     ("summary", {"summary"}, "Daily summary at 10 PM", True),
     ("heal", {"heal"}, "Self-repair: services, disk and battery", True),
+    ("app", {"app_update"}, "New version of the phone app", True),
 ]
 NOTIFY_FLAGS = [        # key, label, default
     ("manual", "Also notify for changes made by hand from the dashboard or app", False),
@@ -4650,7 +4651,8 @@ function copyIp(btn) {
             "Loud sound at home (server microphone)": "صوت عالي بالبيت (مايكروفون السيرفر)",
             "Power source changes (national grid or generator)": "تغيّر مصدر الكهرباء (وطنية أو مولدة)",
             "Daily summary at 10 PM": "ملخص يومي الساعة 10 بالليل",
-            "Self-repair: services, disk and battery": "التصليح الذاتي: الخدمات والهارد والبطارية",
+            "New version of the phone app": "نسخة جديدة من تطبيق الموبايل",
+    "Self-repair: services, disk and battery": "التصليح الذاتي: الخدمات والهارد والبطارية",
             "Also notify for changes made by hand from the dashboard or app": "نبّهني حتى على التغييرات اللي أسويها بإيدي من الداشبورد أو التطبيق",
             "Phone: server unreachable for 30 minutes, and back": "الموبايل: السيرفر ما يوصل 30 دقيقة، ومن يرجع",
             "Home Server": "داشبورد البيت",
@@ -8627,18 +8629,22 @@ def _fcm_key():
 def push_configured():
     return _fcm_key() is not None
 
-def _fcm_access_token(key):
-    if _FCM_AUTH["token"] and time.time() < _FCM_AUTH["exp"] - 120:
-        return _FCM_AUTH["token"]
+def google_token(key, scope):
+    """An access token for the service account, limited to one scope."""
     import jwt  # PyJWT with cryptography, both from the system packages
     now = int(time.time())
-    assertion = jwt.encode({"iss": key["client_email"], "scope": "https://www.googleapis.com/auth/firebase.messaging",
-                            "aud": key.get("token_uri", "https://oauth2.googleapis.com/token"), "iat": now, "exp": now + 3600},
+    uri = key.get("token_uri", "https://oauth2.googleapis.com/token")
+    assertion = jwt.encode({"iss": key["client_email"], "scope": scope, "aud": uri, "iat": now, "exp": now + 3600},
                            key["private_key"], algorithm="RS256")
     body = urlencode({"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion}).encode()
-    with urllib.request.urlopen(key.get("token_uri", "https://oauth2.googleapis.com/token"), data=body, timeout=15) as r:
+    with urllib.request.urlopen(uri, data=body, timeout=15) as r:
         res = json.loads(r.read())
-    _FCM_AUTH.update(token=res["access_token"], exp=now + int(res.get("expires_in", 3600)))
+    return res["access_token"], now + int(res.get("expires_in", 3600))
+
+def _fcm_access_token(key):
+    if not _FCM_AUTH["token"] or time.time() >= _FCM_AUTH["exp"] - 120:
+        token, exp = google_token(key, "https://www.googleapis.com/auth/firebase.messaging")
+        _FCM_AUTH.update(token=token, exp=exp)
     return _FCM_AUTH["token"]
 
 def push_tokens():
@@ -8703,7 +8709,8 @@ def push_event_async(event):
         return
     data = {"type": "event", "id": event.get("id"), "kind": event.get("kind"), "level": event.get("level"),
             "title": event.get("title"), "detail": event.get("detail", ""), "t": event.get("t"),
-            "mac": event.get("mac"), "ask": "1" if event.get("ask") else None, "since": event.get("since"), "diag": event.get("diag"), "slot": event.get("slot")}
+            "mac": event.get("mac"), "ask": "1" if event.get("ask") else None, "since": event.get("since"), "diag": event.get("diag"), "slot": event.get("slot"),
+            "url": event.get("url")}
     threading.Thread(target=_push_or_note, args=(data,), name="push", daemon=True).start()
 
 def _push_or_note(data):
@@ -9047,7 +9054,7 @@ def telegram_wants(row, e, rules=None):
     return True
 
 def telegram_event_async(event):
-    if not telegram_token():
+    if event.get("kind") == "app_update" or not telegram_token():
         return
     rows = [r for r in telegram_recipients() if telegram_wants(r, event)]
     if rows:
@@ -9088,7 +9095,7 @@ def telegram_payload():
         for q in _TG_QUEUE:
             waiting[q[3]] = waiting.get(q[3], 0) + 1
     return {"ok": True, "configured": bool(telegram_token()), "bot": telegram_bot_name(), "max": TELEGRAM_MAX,
-            "categories": [{"key": k, "label": label} for k, _, label, _ in NOTIFY_CATEGORIES],
+            "categories": [{"key": k, "label": label} for k, _, label, _ in NOTIFY_CATEGORIES if k != "app"],
             "recipients": [{"id": r["id"], "name": r.get("name", ""), "chat_id": r["chat_id"], "on": r.get("on", True),
                             "cats": r.get("cats", []), "error": r.get("error", ""), "last_ok": r.get("last_ok"),
                             "waiting": waiting.get(r["id"], 0)} for r in rows]}
@@ -10025,6 +10032,7 @@ def genbal_tick(now=None):
                     ask = next((r for r in genbal_ledger(st, now) if r["key"] == key), None)
         if changed:
             _save_json(GENBAL_FILE, st)
+            _GB_SHEET_WAKE.set()
     if ask:
         # The phone app translates this exact wording (lib/events.dart).
         log_event("genbal", "Enter the generator balance",
@@ -10067,7 +10075,8 @@ def genbal_payload(now=None):
     st = genbal_state()
     base = {"ok": True, "configured": genbal_configured(st), "opening": st["opening"], "start_day": st["start_day"],
             "price": st["price"], "slots": [{"from": a, "to": b} for a, b in st["slots"]],
-            "low_days": st["low_days"], "ask_after_min": GENBAL_ASK_AFTER // 60}
+            "low_days": st["low_days"], "ask_after_min": GENBAL_ASK_AFTER // 60,
+            "sheet": genbal_sheet_status(st)}
     if not base["configured"]:
         return base | {"balance": None, "pending": [], "rows": [], "days": [], "months": []}
     led = genbal_ledger(st, now)
@@ -10139,6 +10148,7 @@ def genbal_enter(data):
             rec["end"] = end
         st["rows"][key] = rec
         _save_json(GENBAL_FILE, st)
+        _GB_SHEET_WAKE.set()
     result = genbal_payload()
     after = result.get("balance")
     # A record in the event log: what the balance was, and what it is now.
@@ -10177,6 +10187,7 @@ def genbal_topup(data):
         rec.setdefault("how", "manual")
         rec["t"] = int(time.time())
         _save_json(GENBAL_FILE, st)
+        _GB_SHEET_WAKE.set()
     return genbal_payload()
 
 def genbal_settings(data):
@@ -10222,6 +10233,155 @@ def genbal_settings(data):
             raise ValueError("Opening balance is required.")
         _save_json(GENBAL_FILE, st)
     return genbal_payload()
+
+# --- The same periods, written into the user's own Google Sheet. The sheet
+#     already has a row for every period with its formulas; only the input
+#     cells are filled: E (end balance), F (off), I (added) and O (notes).
+#     The phone is the source: a cell is written when its period changes here,
+#     so an edit made by hand in the sheet stays until then.
+#     GENBAL_SHEET_ID, GENBAL_SHEET_TAB and GENBAL_SHEET_FROM (first day to
+#     write; older rows are never touched) are set in dashboard.env. The sheet
+#     must be shared with the service account of FCM_KEY_FILE. ---
+GENBAL_SHEET_ID = os.environ.get("GENBAL_SHEET_ID", "").strip()
+GENBAL_SHEET_TAB = os.environ.get("GENBAL_SHEET_TAB", "Balance Tracker").strip()
+GENBAL_SHEET_FROM = os.environ.get("GENBAL_SHEET_FROM", "").strip()
+GENBAL_SHEET_FILE = "/home/saif/.dashboard_genbal_sheet.json"
+GENBAL_SHEET_RETRY = 600
+_GB_SHEET_WAKE = threading.Event()
+_GB_SHEET_LOCK = threading.Lock()
+
+def genbal_sheet_on():
+    return bool(GENBAL_SHEET_ID and re.fullmatch(r"\d{4}-\d\d-\d\d", GENBAL_SHEET_FROM))
+
+def _gb_sheet_wanted(st):
+    """What each period's input cells should hold, by period key."""
+    out = {}
+    for key, r in st["rows"].items():
+        day, _, i = key.partition("#")
+        if day < GENBAL_SHEET_FROM or not i.isdigit() or int(i) >= len(st["slots"]):
+            continue
+        out[key] = {"end": r.get("end"), "off": bool(r.get("off")), "added": float(r.get("added") or 0),
+                    "note": str(r.get("note") or ""), "from": st["slots"][int(i)][0]}
+    return out
+
+def _gb_sheet_changes(st, sent):
+    want = _gb_sheet_wanted(st)
+    changes = {k: v for k, v in want.items() if sent.get(k) != v}
+    # A period cleared here (an automatic "no generator" undone) is emptied there too.
+    for k, old in sent.items():
+        if k not in want and not old.get("cleared"):
+            changes[k] = {"end": None, "off": False, "added": 0.0, "note": "", "from": old["from"], "cleared": True}
+    return changes
+
+def _gb_sheet_call(token, path, body=None):
+    req = urllib.request.Request(f"https://sheets.googleapis.com/v4/spreadsheets/{quote(GENBAL_SHEET_ID, safe='')}{path}",
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return json.loads(r.read())
+
+def _gb_sheet_rows(values):
+    """Sheet row (from 0) of every period, found by its date and start time."""
+    rows = {}
+    for n, v in enumerate(values):
+        if len(v) >= 2 and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v[:2]):
+            day = datetime(1899, 12, 30) + timedelta(days=int(v[0]))
+            mins = round((v[1] % 1) * 1440)
+            rows.setdefault((f"{day:%Y-%m-%d}", f"{mins // 60:02d}:{mins % 60:02d}"), n)
+    return rows
+
+def _gb_sheet_requests(gid, changes, rows, sent):
+    """One request per cell. A note is sent as plain text, never as a formula."""
+    reqs, missing = [], []
+    def cell(row, col, value):
+        reqs.append({"updateCells": {"range": {"sheetId": gid, "startRowIndex": row, "endRowIndex": row + 1,
+                                               "startColumnIndex": col, "endColumnIndex": col + 1},
+                                     "rows": [{"values": [{"userEnteredValue": value} if value else {}]}],
+                                     "fields": "userEnteredValue"}})
+    for key, c in sorted(changes.items()):
+        row = rows.get((key.split("#")[0], c["from"]))
+        if row is None:
+            missing.append(key)
+            continue
+        old = sent.get(key) or {}
+        # Without a reading the sheet's own formula goes back: off = start balance.
+        cell(row, 4, {"numberValue": c["end"]} if c["end"] is not None else {"formulaValue": f"=if(F{row + 1},D{row + 1},)"})
+        cell(row, 5, {"boolValue": c["off"]})
+        if c["added"] or old.get("added"):
+            cell(row, 8, {"numberValue": c["added"]} if c["added"] else None)
+        if c["note"] or old.get("note"):
+            cell(row, 14, {"stringValue": c["note"]} if c["note"] else None)
+    return reqs, missing
+
+def _gb_sheet_error(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            msg = json.loads(exc.read())["error"]["message"]
+        except Exception:
+            msg = ""
+        if "has not been used" in msg or "disabled" in msg:
+            return "Google Sheets API is not enabled yet."
+        if exc.code in (403, 404):
+            return "The sheet is not shared with the server."
+        return f"Google answered with error {exc.code}."
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return "Google could not be reached."
+    return str(exc) if isinstance(exc, ValueError) else "The sheet could not be updated."
+
+def genbal_sheet_sync():
+    """Write the periods that changed. Returns how many were written."""
+    if not genbal_sheet_on():
+        return 0
+    with _GB_SHEET_LOCK:
+        st = genbal_state()
+        log = _load_json(GENBAL_SHEET_FILE, {})
+        sent = log.setdefault("sent", {})
+        changes = _gb_sheet_changes(st, sent)
+        if not changes:
+            if log.pop("error", None):
+                _save_json(GENBAL_SHEET_FILE, log)
+            return 0
+        try:
+            key = _fcm_key()
+            if not key:
+                raise ValueError("The Google key is missing on the server.")
+            token, _ = google_token(key, "https://www.googleapis.com/auth/spreadsheets")
+            meta = _gb_sheet_call(token, "?fields=sheets.properties(sheetId,title)")
+            gid = next((x["properties"]["sheetId"] for x in meta["sheets"] if x["properties"]["title"] == GENBAL_SHEET_TAB), None)
+            if gid is None:
+                raise ValueError("The tab was not found in the sheet.")
+            rng = quote("'" + GENBAL_SHEET_TAB.replace("'", "''") + "'!A:B", safe="")
+            got = _gb_sheet_call(token, f"/values/{rng}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER")
+            reqs, missing = _gb_sheet_requests(gid, changes, _gb_sheet_rows(got.get("values", [])), sent)
+            if reqs:
+                _gb_sheet_call(token, ":batchUpdate", {"requests": reqs})
+        except Exception as exc:
+            log["error"] = _gb_sheet_error(exc)
+            _save_json(GENBAL_SHEET_FILE, log)
+            print(f"balance sheet: {log['error']}", flush=True)
+            return 0
+        done = [k for k in changes if k not in missing]
+        sent.update({k: changes[k] for k in done})
+        log["error"] = "Some periods have no row in the sheet." if missing else None
+        if done:
+            log["at"] = int(time.time())
+        _save_json(GENBAL_SHEET_FILE, log)
+        return len(done)
+
+def genbal_sheet_status(st):
+    if not genbal_sheet_on():
+        return None
+    log = _load_json(GENBAL_SHEET_FILE, {})
+    return {"at": log.get("at"), "error": log.get("error"), "waiting": len(_gb_sheet_changes(st, log.get("sent", {})))}
+
+def genbal_sheet_loop():
+    while True:
+        try:
+            genbal_sheet_sync()
+        except Exception as exc:  # never let the loop die
+            print(f"balance sheet: {exc}", flush=True)
+        _GB_SHEET_WAKE.wait(GENBAL_SHEET_RETRY)
+        _GB_SHEET_WAKE.clear()
 
 GENBAL_OCR_MAX_BYTES = 12 * 1024 * 1024
 _GB_MONEY_RE = re.compile(r'^\d[\d,]*\.\d{1,3}$|^\d{1,3}(?:,\d{3})+$')
@@ -11150,6 +11310,53 @@ def api_schedule_delete(sid):
         return jsonify({"ok": False, "error": "No such schedule."}), 404
     return jsonify(schedules_payload())
 
+# --- New versions of the phone app. tool/publish.py in the app's own
+#     repository puts the APK and latest.json here (and a copy on Google
+#     Drive); phones get a notification and install it from the app. ---
+APP_RELEASE_DIR = os.environ.get("APP_RELEASE_DIR", "/home/saif/.dashboard_app")
+
+def app_release():
+    """The published version, or None."""
+    rel = _load_json(os.path.join(APP_RELEASE_DIR, "latest.json"), {})
+    name = str(rel.get("file") or "")
+    if not isinstance(rel.get("code"), int) or not re.fullmatch(r"[A-Za-z0-9._-]+\.apk", name):
+        return None
+    path = os.path.join(APP_RELEASE_DIR, name)
+    return dict(rel, path=path) if os.path.isfile(path) else None
+
+@app.route("/api/v1/app/latest")
+def api_app_latest():
+    rel = app_release()
+    if not rel:
+        return jsonify({"ok": True, "available": False})
+    return jsonify({"ok": True, "available": True, **{k: rel.get(k) for k in ("version", "code", "size", "sha256", "notes", "at", "drive_url")}})
+
+@app.route("/api/v1/app/download")
+def api_app_download():
+    rel = app_release()
+    if not rel:
+        return jsonify({"ok": False, "error": "No app version is published."}), 404
+    return send_file(rel["path"], mimetype="application/vnd.android.package-archive", as_attachment=True, download_name=rel["file"])
+
+def app_release_tick():
+    """Tell the phones once about each published version."""
+    rel = app_release()
+    seen = os.path.join(APP_RELEASE_DIR, "notified.json")
+    if not rel or rel["code"] <= _load_json(seen, {}).get("code", 0):
+        return False
+    _save_json(seen, {"code": rel["code"]})
+    # The phone app translates this exact wording (lib/events.dart).
+    log_event("app_update", f"App {rel.get('version')} is ready", str(rel.get("notes") or "")[:300], url=rel.get("drive_url"))
+    return True
+
+def app_release_loop():
+    while True:
+        try:
+            app_release_tick()
+        except Exception as exc:  # never let the loop die
+            print(f"app release: {exc}", flush=True)
+        time.sleep(30)
+
 @app.route("/api/v1/logout", methods=["POST"])
 def api_logout():
     session.clear()
@@ -11165,6 +11372,8 @@ if __name__ == "__main__":
     threading.Thread(target=sound_loop, name="sound", daemon=True).start()
     threading.Thread(target=power_loop, name="power", daemon=True).start()
     threading.Thread(target=genbal_loop, name="genbal", daemon=True).start()
+    threading.Thread(target=genbal_sheet_loop, name="genbal-sheet", daemon=True).start()
+    threading.Thread(target=app_release_loop, name="app-release", daemon=True).start()
     threading.Thread(target=summary_loop, name="summary", daemon=True).start()
     threading.Thread(target=doctor_loop, name="doctor", daemon=True).start()
     threading.Thread(target=heal_loop, name="heal", daemon=True).start()
