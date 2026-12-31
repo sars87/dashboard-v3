@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v15.8"
+VERSION = "v15.9"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -4130,6 +4130,11 @@ HTML = '''
         .hm-ev:last-child { border: 0; } .hm-ev div { flex: 1; min-width: 0; overflow-wrap: anywhere; } .hm-ev small { display: block; font-size: 13px; color: var(--au-mute); } .hm-ev time { font-size: 13.5px; white-space: nowrap; }
         .hm-warn { background: #46331f; color: #ffc398; border-radius: 14px; padding: 12px 16px; font-size: 14.5px; margin-bottom: 16px; }
         .hm-warn[hidden] { display: none; }
+        .hm-build { margin-bottom: 16px; } .hm-build[hidden] { display: none; }
+        .hm-build > div:first-child { display: flex; justify-content: space-between; gap: 12px; font-weight: 600; }
+        .hm-bar { height: 10px; border-radius: 5px; background: rgba(128,128,128,.25); overflow: hidden; margin: 10px 0 8px; }
+        .hm-bar i { display: block; height: 100%; border-radius: 5px; background: var(--nat); transition: width .6s; }
+        .hm-build.bad .hm-bar i { background: #ff9a9a; } .hm-build.bad .hm-k { color: #ff9a9a; }
         .hm-q { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
         .hm-q button { border: 0; background: none; box-shadow: none; color: var(--au-ink); font: 500 13px var(--au-font-body); display: flex; flex-direction: column; align-items: center; gap: 6px; cursor: pointer; padding: 0; }
         .hm-q button span { width: 52px; height: 52px; border-radius: 16px; background: var(--au-tint); display: grid; place-items: center; }
@@ -5008,6 +5013,11 @@ function copyIp(btn) {
         <main class="ch-main" id="ch_main" data-pct="{{ (phstats or {}).pct if (phstats or {}).pct is not none else '' }}">
         <section class="section" data-tab="home" aria-label="الرئيسية">
             <div class="hm-warn" id="hm_warn" role="status" hidden></div>
+            <div class="hm-card hm-build" id="hm_build" hidden>
+                <div><span id="hm_b_t"></span><span id="hm_b_p" dir="ltr"></span></div>
+                <div class="hm-bar" id="hm_b_bar" role="progressbar" aria-labelledby="hm_b_t" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+                <div class="hm-k" id="hm_b_d"></div>
+            </div>
             <div class="hm">
                 <div>
                     <div class="hm-card">
@@ -6678,12 +6688,34 @@ function copyIp(btn) {
         function setMetric(id, value, suffix){
             const el = document.getElementById(id); if(el) el.textContent = String(value) + (suffix || '');
         }
+        // The next version of the phone app, while it is being built.
+        function showBuild(b){
+            const box = document.getElementById('hm_build');
+            if(!box) return;
+            box.hidden = !b;
+            if(!b) return;
+            const min = b.left === 1 ? 'دقيقة' : b.left === 2 ? 'دقيقتين' : b.left + (b.left <= 10 ? ' دقايق' : ' دقيقة');
+            const text = {
+                building: b.slow ? 'ياخذ وقت أكثر من العادة' : 'باقي حوالي ' + min,
+                checking: 'دا ينفحص', built: 'خلص البناء، ينتظر موافقتك للنشر', publishing: 'دا ينّشر',
+                done: 'جاهز، حدّثه من التطبيق', failed: 'فشل البناء'
+            }[b.state] || '';
+            document.getElementById('hm_b_t').textContent = 'تطبيق الموبايل ' + b.version;
+            document.getElementById('hm_b_p').textContent = b.pct + '%';
+            document.getElementById('hm_b_d').textContent = text;
+            const bar = document.getElementById('hm_b_bar');
+            bar.setAttribute('aria-valuenow', b.pct);
+            bar.setAttribute('aria-valuetext', b.pct + '%، ' + text);
+            bar.firstElementChild.style.width = b.pct + '%';
+            box.classList.toggle('bad', b.state === 'failed');
+        }
         async function refreshData(){
             try {
                 const r = await fetch('/api/quick-status', {cache:'no-store'});
                 if(r.status === 401){ location.href = '/'; return; }
                 if(!r.ok) return;
                 const d = await r.json();
+                showBuild(d.app_build);
                 setMetric('hdr_uptime', 'up ' + (d.uptime || '—'));
                 const header = document.getElementById('hdr_status');
                 if(header){
@@ -7591,6 +7623,7 @@ def _quick_status_payload():
         "speedtest": cached("quick_speedtest", 2, speedtest),
         "services": services,
         "outages": internet_outage_rows(),
+        "app_build": app_build(),
     }
 
 
@@ -8334,6 +8367,7 @@ def api_overview():
     values["recent"] = {"queries": queries, "domain": domain, "client": client}
     values["notes"] = get_secure_notes()
     values["version"] = VERSION
+    values["app_build"] = app_build()
     values["ok"] = True
     return jsonify(values)
 
@@ -10468,7 +10502,7 @@ def genbal_sheet_sync():
         except Exception as exc:
             log["error"] = _gb_sheet_error(exc)
             _save_json(GENBAL_SHEET_FILE, log)
-            print(f"balance sheet: {log['error']}", flush=True)
+            print(f"balance sheet: {log['error']} ({type(exc).__name__})", flush=True)
             return 0
         done = [k for k in changes if k not in missing]
         sent.update({k: changes[k] for k in done})
@@ -10484,14 +10518,34 @@ def genbal_sheet_status(st):
     log = _load_json(GENBAL_SHEET_FILE, {})
     return {"at": log.get("at"), "error": log.get("error"), "waiting": len(_gb_sheet_changes(st, log.get("sent", {})))}
 
+def _gb_sheet_pause(fails):
+    """Wait for the next try: soon after a failure, then less and less often.
+    A new reading, or the internet coming back, ends the wait. Returns True
+    when the count of failures starts again."""
+    until = time.monotonic() + (min(GENBAL_SHEET_RETRY, 15 * 2 ** min(fails - 1, 10)) if fails else GENBAL_SHEET_RETRY)
+    online = internet() if fails else True
+    while (left := until - time.monotonic()) > 0:
+        if _GB_SHEET_WAKE.wait(min(left, 10) if fails else left):
+            _GB_SHEET_WAKE.clear()
+            return True
+        if fails:
+            was, online = online, internet()
+            if online and not was:
+                return True
+    return False
+
 def genbal_sheet_loop():
+    fails = 0
     while True:
         try:
             genbal_sheet_sync()
+            failed = bool(genbal_sheet_on() and _load_json(GENBAL_SHEET_FILE, {}).get("error"))
         except Exception as exc:  # never let the loop die
             print(f"balance sheet: {exc}", flush=True)
-        _GB_SHEET_WAKE.wait(GENBAL_SHEET_RETRY)
-        _GB_SHEET_WAKE.clear()
+            failed = True
+        fails = fails + 1 if failed else 0
+        if _gb_sheet_pause(fails):
+            fails = 0
 
 GENBAL_OCR_MAX_BYTES = 12 * 1024 * 1024
 _GB_MONEY_RE = re.compile(r'^\d[\d,]*\.\d{1,3}$|^\d{1,3}(?:,\d{3})+$')
@@ -11433,6 +11487,35 @@ def app_release():
         return None
     path = os.path.join(APP_RELEASE_DIR, name)
     return dict(rel, path=path) if os.path.isfile(path) else None
+
+def app_build(now=None):
+    """How far the next app version is, or None when there is nothing to show.
+    tool/build.py and tool/publish.py write build.json. The build tools report
+    no percentage, so it is worked out from how long earlier builds took; only
+    a published version is 100."""
+    b = _load_json(os.path.join(APP_RELEASE_DIR, "build.json"), {})
+    now = time.time() if now is None else now
+    try:
+        state, started, at = str(b["state"]), float(b["started"]), float(b["at"])
+        usual = max(60.0, float(b.get("usual") or 840))
+    except (KeyError, TypeError, ValueError):
+        return None
+    # The build reports every few seconds; silence means it was cut off.
+    if state in ("building", "checking", "publishing") and now - at > 120:
+        state = "failed"
+    keep = {"building": 0, "checking": 0, "publishing": 0, "built": 86400, "failed": 43200, "done": 1800}
+    if state not in keep or (keep[state] and now - at > keep[state]):
+        return None
+    ran = max(0.0, (at if state == "failed" else now) - started)
+    out = {"version": str(b.get("version") or "")[:20], "state": state, "left": None, "slow": False}
+    if state in ("building", "failed"):
+        out["pct"] = int(min(95, ran / usual * 95))
+    else:
+        out["pct"] = {"checking": 96, "built": 97, "publishing": 98, "done": 100}[state]
+    if state == "building":
+        out["slow"] = ran > usual
+        out["left"] = None if out["slow"] else max(1, round((usual - ran) / 60))
+    return out
 
 @app.route("/api/v1/app/latest")
 def api_app_latest():
