@@ -62,7 +62,7 @@ def _bearer_token_valid():
         return True
     except (BadSignature, SignatureExpired, ValueError):
         return False
-VERSION = "v16.1"
+VERSION = "v16.2"
 GITHUB_REPO_FILE = "/home/saif/.dashboard_repo_url"
 DEFAULT_REPO_URL = "https://github.com/sars87/dashboard-v3.git"
 DEPLOY_REPO_ALIASES = {DEFAULT_REPO_URL, "git@github.com:sars87/dashboard-v3.git"}
@@ -907,7 +907,7 @@ NOTIFY_CATEGORIES = [   # key, event kinds, label, on by default
     ("devices", {"device_new"}, "New device on the network", True),
     ("fiber", {"fiber", "internet"}, "Fiber and internet", True),
     ("system", {"disk", "temperature", "server", "router"}, "Disk, temperature and reboots", True),
-    ("sound", {"sound"}, "Loud sound at home (server microphone)", True),
+    ("sound", {"sound", "sound_hour"}, "Sounds at home: a summary every hour, a siren right away", True),
     ("power", {"power"}, "Power source changes (national grid or generator)", True),
     ("genbal", {"genbal"}, "Generator balance: ask for the reading, warn when it is running low or a period used more than usual", True),
     ("summary", {"summary"}, "Daily summary at 10 PM", True),
@@ -947,6 +947,8 @@ def event_should_notify(e, rules=None):
     kind = e.get("kind")
     if kind == "server" and str(e.get("title", "")).startswith("Dashboard"):
         return False                      # dashboard restart, not a reboot
+    if e.get("quiet"):                    # a loud sound: told in the hourly summary
+        return False
     if kind in ("device_block", "wol"):  # always done by hand
         return rules["manual"]
     cat = next((k for k, kinds, _, _ in NOTIFY_CATEGORIES if kind in kinds), None)
@@ -4668,7 +4670,7 @@ function copyIp(btn) {
             "Fiber and internet": "الفايبر والإنترنت",
             "server": "سيرفر",
             "Disk, temperature and reboots": "الهارد، الحرارة وإعادة التشغيل",
-            "Loud sound at home (server microphone)": "صوت عالي بالبيت (مايكروفون السيرفر)",
+            "Sounds at home: a summary every hour, a siren right away": "أصوات البيت: ملخص كل ساعة، وصافرة الإنذار فوراً",
             "Power source changes (national grid or generator)": "تغيّر مصدر الكهرباء (وطنية أو مولدة)",
             "Daily summary at 10 PM": "ملخص يومي الساعة 10 بالليل",
             "New version of the phone app": "نسخة جديدة من تطبيق الموبايل",
@@ -8994,6 +8996,8 @@ _TG_RULES = [(re.compile(a), b) for a, b in [
     (r'^Enter the generator balance$', '⛽ اكتب رصيد المولدة'),
     (r'^Generator used more than usual$', '⚠️ المولدة صرفت أكثر من المعتاد'),
     (r'^Fire alarm sound · (.+) dB$', '🔥 صوت إنذار حريق بالبيت ({1} dB)'),
+    (r'^Alarm or siren sound · (.+) dB$', '🚨 صوت صافرة إنذار بالبيت ({1} dB)'),
+    (r'^Sounds from (\d+:\d+) to (\d+:\d+)$', '🔊 أصوات البيت من {h1} إلى {h2}'),
     (r'^Loud voice: (.+) · (.+) dB for (\d+) s$', 'صوت عالي: {t1} ({2} dB لمدة {3} ثانية)'),
     (r'^Loud sound: (.+) · (.+) dB for (\d+) s$', 'صوت عالي بالبيت: {t1} ({2} dB لمدة {3} ثانية)'),
     (r'^Loud sound: (.+) dB for (\d+) s$', 'صوت عالي بالبيت: {1} dB لمدة {2} ثانية'),
@@ -9060,7 +9064,7 @@ def tg_event_title(title):
         if m:
             out = ar
             for i, g in enumerate(m.groups(), 1):
-                out = out.replace(f"{{t{i}}}", _tg_bidi(_tg_ar(g or ""))).replace(f"{{{i}}}", _tg_bidi(g or ""))
+                out = out.replace(f"{{h{i}}}", _tg_bidi(clock12_text(g, True))).replace(f"{{t{i}}}", _tg_bidi(_tg_ar(g or ""))).replace(f"{{{i}}}", _tg_bidi(g or ""))
             return out
     return _tg_ar(title)
 
@@ -9081,6 +9085,15 @@ def _tg_summary_part(p):
     if m:
         return f"أعلى صوت: {_tg_ar(m.group(1))} ({_tg_times(int(m.group(2)))})"
     return p
+
+def _tg_sound_part(p):
+    m = re.match(r'^(.+): (\d+) times$', p)
+    if m:
+        return f"{_tg_ar(m.group(1))}: {_tg_times(int(m.group(2)))}"
+    m = re.match(r'^Loudest: (.+), (\S+) dB at (\d+:\d+)$', p)
+    if m:
+        return f"أعلى صوت: {_tg_ar(m.group(1))} ({_tg_bidi(m.group(2) + ' dB')}) الساعة {_tg_bidi(clock12_text(m.group(3), True))}"
+    return _tg_ar(p)
 
 def _tg_repair_part(p):
     m = re.match(r'^Down for (?:(\d+) h)? ?(?:(\d+) min)?$', p)
@@ -9105,6 +9118,8 @@ def tg_event_detail(e):
     kind = e.get("kind")
     if kind == "summary":
         return "\n".join(_tg_summary_part(p) for p in d.split(" · ") if p)
+    if kind == "sound_hour":
+        return "\n".join(_tg_sound_part(p) for p in d.split(" · ") if p)
     if kind in ("internet", "heal"):
         return "\n".join(_tg_repair_part(p) for p in d.split(" · ") if p)
     m = re.match(r'^Pi-hole group (.+)$', d)
@@ -9141,7 +9156,7 @@ def telegram_wants(row, e, rules=None):
     if not row.get("on", True):
         return False
     kind = e.get("kind")
-    if kind == "server" and str(e.get("title", "")).startswith("Dashboard"):
+    if e.get("quiet") or kind == "server" and str(e.get("title", "")).startswith("Dashboard"):
         return False
     cat = next((k for k, kinds, _, _ in NOTIFY_CATEGORIES if kind in kinds), None)
     if not cat or cat not in row.get("cats", []):
@@ -9446,6 +9461,47 @@ def sound_ai(raw):
         print("sound AI failed:", exc, flush=True)
         return None
 
+def siren_kind(ai):
+    """("fire_alarm" or "alarm", score) when the model hears one, else None."""
+    mean = {n: s for n, s in ai.get("top", [])}
+    peak = ai.get("max", {})
+    score = lambda classes, src: max([src.get(c, 0.0) for c in classes] or [0.0])
+    fire = score(SOUND_KINDS[0][2], peak)
+    if fire >= 0.15:  # safety first: any clear smoke-alarm window wins
+        return "fire_alarm", round(fire, 2)
+    best = max((score(classes, mean), key) for key, _, classes in SOUND_KINDS)
+    if best[1] in SIREN_TITLES and best[0] >= 0.1 and best[0] > score(VOICE_CLASSES, mean):
+        return best[1], round(best[0], 2)
+    return None
+
+# A siren is the only sound that notifies by itself. It never waits for the
+# hour or for the gap between loud sounds; one that keeps going is repeated
+# after this many seconds.
+SIREN_TITLES = {"fire_alarm": "Fire alarm sound", "alarm": "Alarm or siren sound"}
+SIREN_REPEAT = {"fire_alarm": 120, "alarm": 600}
+_SIREN = {"last": {}, "checking": False}
+_SIREN_LOCK = threading.Lock()
+
+def siren_alert(kind, loudest):
+    with _SIREN_LOCK:
+        if time.time() - _SIREN["last"].get(kind, 0) < SIREN_REPEAT[kind]:
+            return False
+        _SIREN["last"][kind] = time.time()
+    log_event("sound", f"{SIREN_TITLES[kind]} · {loudest:.0f} dB", "Heard by the server microphone",
+              level="critical", db=round(loudest, 1), who="other", sound=kind)
+    return True
+
+def _siren_check(raw, loudest):
+    """A look at a loud stretch that is still going on."""
+    try:
+        found = siren_kind(sound_ai(raw) or {})
+        if found:
+            siren_alert(found[0], loudest)
+    except Exception as exc:
+        print("siren check failed:", exc, flush=True)
+    finally:
+        _SIREN["checking"] = False
+
 def classify_sound(raw, st):
     """Who or what made a loud stretch: dict with group (man/woman/child/
     other), pitch, share, sound (kind key or ''), label (English) and score."""
@@ -9543,11 +9599,8 @@ def _voice_finish(raw, start, secs, loudest):
         clip = None if human or c["label"] in NOISE_LABELS else _save_sound_clip(raw, start)
         rec = [int(start), int(secs), round(loudest, 1), c["pitch"], c["group"], c["share"],
                c["sound"], c["label"], c["score"], clip]
-        # A fire alarm is never held back by the wait between alerts.
-        if c["sound"] == "fire_alarm" and time.time() - _SOUND.get("last_fire", 0) > 120:
-            _SOUND["last_fire"] = time.time()
-            log_event("sound", f"Fire alarm sound · {loudest:.0f} dB", "Heard by the server microphone",
-                      level="critical", db=round(loudest, 1), who="other", sound="fire_alarm")
+        if c["sound"] in SIREN_TITLES:
+            siren_alert(c["sound"], loudest)
         with _VOICE_LOCK:
             data = _load_json(VOICE_FILE, [])
             data = [x for x in data if isinstance(x, list) and x and x[0] >= time.time() - 30 * 86400]
@@ -9560,11 +9613,17 @@ def _voice_feed(rms_db, samples, st):
     v = _VOICE
     if st["voices"] and rms_db >= st["threshold"]:
         if not v["buf"]:
-            v.update(start=time.time(), loudest=-99.0, secs=0)
+            v.update(start=time.time(), loudest=-99.0, secs=0, tail=[])
         if len(v["buf"]) < SOUND_RATE * 2 * 10:  # 10 s is plenty
             v["buf"].extend(samples.tobytes())
         v["loudest"] = max(v["loudest"], rms_db)
         v["secs"] += 1
+        v["tail"] = (v.get("tail") or [])[-5:] + [samples.tobytes()]
+        # Still loud after 3 s, then every 10 s: a siren must not wait for silence.
+        if v["secs"] % 10 == 3 and not _SIREN["checking"]:
+            _SIREN["checking"] = True
+            threading.Thread(target=_siren_check, args=(b"".join(v["tail"]), v["loudest"]),
+                             name="siren", daemon=True).start()
         v["quiet"] = 0
     elif v["buf"]:
         v["quiet"] += 1
@@ -9574,7 +9633,7 @@ def _voice_feed(rms_db, samples, st):
                              name="voice", daemon=True).start()
 
 def _sound_alert(raw, loudest, secs, threshold):
-    """Push a loud-sound alert that says who or what it was."""
+    """Log a loud sound with who or what it was. Only a siren notifies."""
     c = {"group": "other", "label": "", "sound": "", "pitch": None}
     try:
         if raw:
@@ -9582,10 +9641,9 @@ def _sound_alert(raw, loudest, secs, threshold):
     except Exception as exc:
         print("alert analysis failed:", exc, flush=True)
     detail = f"Threshold {threshold} dB" + (f" · {c['pitch']} Hz" if c.get("pitch") else "")
-    extra = {"db": round(loudest, 1), "who": c["group"], "sound": c.get("sound", "")}
-    if c.get("sound") == "fire_alarm":
-        _SOUND["last_fire"] = time.time()
-        log_event("sound", f"Fire alarm sound · {loudest:.0f} dB", detail, level="critical", **extra)
+    extra = {"db": round(loudest, 1), "who": c["group"], "sound": c.get("sound", ""), "quiet": True}
+    if c.get("sound") in SIREN_TITLES:
+        siren_alert(c["sound"], loudest)
     elif c["group"] in GROUP_LABELS:
         log_event("sound", f"Loud voice: {GROUP_LABELS[c['group']]} · {loudest:.0f} dB for {secs} s", detail,
                   level="warn", **extra)
@@ -9593,6 +9651,61 @@ def _sound_alert(raw, loudest, secs, threshold):
         log_event("sound", f"Loud sound: {c['label']} · {loudest:.0f} dB for {secs} s", detail, level="warn", **extra)
     else:
         log_event("sound", f"Loud sound: {loudest:.0f} dB for {secs} s", detail, level="warn", **extra)
+
+# --- The hourly sound summary: what was heard in the hour that just ended, as
+#     one notification. An hour without sounds sends nothing. ---
+SOUND_HOUR_FILE = "/home/saif/.dashboard_sound_hour.json"
+
+def sound_hour_parts(a, b):
+    """["Children: 12 times", …, "Loudest: Dog, -26 dB at 13:25"], most frequent
+    first. The phone app translates each part (lib/events.dart): keep the wording."""
+    heard = []   # (label, dB, time)
+    for x in _load_json(VOICE_FILE, []):
+        if not (isinstance(x, list) and len(x) >= 5 and a <= x[0] < b):
+            continue
+        kind, label = (x[6] if len(x) > 6 else ""), (x[7] if len(x) > 7 else "")
+        if x[4] in GROUP_LABELS and kind != "crying":
+            label = GROUP_LABELS[x[4]]
+        elif label in NOISE_LABELS:
+            continue
+        elif label in VOICE_CLASSES:
+            label = "Voice"
+        elif kind in ("", "unknown"):   # the model's guess is too weak to name
+            label = "Other sounds"
+        heard.append((label, x[2], x[0]))
+    if not sound_settings()["voices"]:  # no names: count the loud moments
+        heard = [("Other sounds", e.get("db", -99), e["t"]) for e in _load_json(EVENTS_FILE, [])
+                 if e.get("kind") == "sound" and e.get("quiet") and a <= e.get("t", 0) < b]
+    if not heard:
+        return []
+    counts = {}
+    for label, _, _ in heard:
+        counts[label] = counts.get(label, 0) + 1
+    rows = sorted(counts.items(), key=lambda r: (r[0] == "Other sounds", -r[1]))
+    top = max(heard, key=lambda r: r[1])
+    return [f"{label}: {n} times" for label, n in rows] + [
+        f"Loudest: {top[0]}, {top[1]:.0f} dB at {datetime.fromtimestamp(top[2]).strftime('%H:%M')}"]
+
+def sound_hour_tick(now=None):
+    now = time.time() if now is None else now
+    end = int(datetime.fromtimestamp(now).replace(minute=0, second=0, microsecond=0).timestamp())
+    # One minute of grace: a sound across the hour is still being named.
+    if now - end < 60 or _load_json(SOUND_HOUR_FILE, {}).get("end") == end:
+        return False
+    _save_json(SOUND_HOUR_FILE, {"end": end})
+    parts = sound_hour_parts(end - 3600, end)
+    if parts:
+        hm = lambda t: datetime.fromtimestamp(t).strftime("%H:%M")
+        log_event("sound_hour", f"Sounds from {hm(end - 3600)} to {hm(end)}", " · ".join(parts))
+    return bool(parts)
+
+def sound_hour_loop():
+    while True:
+        time.sleep(30)
+        try:
+            sound_hour_tick()
+        except Exception as exc:  # never let the loop die
+            print(f"sound hour: {exc}", flush=True)
 
 def voices_payload(days=7):
     import datetime as _dt
@@ -11673,6 +11786,7 @@ if __name__ == "__main__":
     threading.Thread(target=schedule_loop, name="schedules", daemon=True).start()
     threading.Thread(target=event_watcher, name="event-watcher", daemon=True).start()
     threading.Thread(target=sound_loop, name="sound", daemon=True).start()
+    threading.Thread(target=sound_hour_loop, name="sound-hour", daemon=True).start()
     threading.Thread(target=power_loop, name="power", daemon=True).start()
     threading.Thread(target=genbal_loop, name="genbal", daemon=True).start()
     threading.Thread(target=genbal_sheet_loop, name="genbal-sheet", daemon=True).start()
